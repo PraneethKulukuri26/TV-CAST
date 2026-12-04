@@ -248,6 +248,106 @@ class GuiControllerTests(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    def test_seek_holds_target_until_tv_catches_up_without_snapback(self) -> None:
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "movie.mp4"
+            vid.write_bytes(b"0000")
+            ctrl = CastController(temp_dir=root / "t", state_file=root / "s.json", log_dir=root)
+            try:
+                seek_gate = threading.Event()
+                seek_started = threading.Event()
+                mc = FakeMC()
+                mc.status.player_state = "PLAYING"
+                mc.status.current_time = 240.0
+                mc.status.duration = 3600.0
+                mc.status.last_updated = datetime(2026, 12, 4, 12, 0, 0)
+
+                seek_calls: list[float] = []
+
+                def fake_seek_to_position(target: float) -> None:
+                    seek_calls.append(target)
+                    seek_started.set()
+                    seek_gate.wait(timeout=2.0)
+
+                ctrl.session = SimpleNamespace(
+                    mc=mc,
+                    generated_temp_files=[],
+                    get_position_duration_state=lambda: (mc.status.current_time, mc.status.duration, mc.status.player_state),
+                    seek_to_position=fake_seek_to_position,
+                    check_subtitle_fetch_diagnostic=lambda: None,
+                )
+
+                ctrl.seek_to(1757.0)
+                self.assertTrue(seek_started.wait(timeout=2.0))
+
+                # While seek/FFmpeg is running and mc.status still shows old 240s, must hold 1757s
+                state, pos, _ = ctrl.poll_playback()
+                self.assertEqual(state, "SEEKING")
+                self.assertAlmostEqual(pos, 1757.0)
+
+                # Release seek_to_position, while mc.status briefly still carries old 240s
+                seek_gate.set()
+                time.sleep(0.1)
+                state2, pos2, _ = ctrl.poll_playback()
+                self.assertEqual(state2, "SEEKING")
+                self.assertAlmostEqual(pos2, 1757.0)
+
+                # Once TV emits fresh status near 1757s, snap lock releases smoothly
+                mc.status.current_time = 1757.4
+                mc.status.last_updated = datetime(2026, 12, 4, 12, 0, 2)
+                ctrl._pending_seek_done_at = time.monotonic() - 0.5
+                state3, pos3, _ = ctrl.poll_playback()
+                self.assertEqual(state3, "PLAYING")
+                self.assertAlmostEqual(pos3, 1757.4)
+                self.assertEqual(seek_calls, [1757.0])
+            finally:
+                seek_gate.set()
+                ctrl.close()
+
+    def test_rapid_relative_seeks_accumulate_and_coalesce(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctrl = CastController(temp_dir=root / "t", state_file=root / "s.json", log_dir=root)
+            try:
+                gate = threading.Event()
+                started = threading.Event()
+                ctrl._cast_actor.submit(lambda: (started.set(), gate.wait(timeout=2.0)))
+                self.assertTrue(started.wait(timeout=2.0))
+
+                mc = FakeMC()
+                mc.status.player_state = "PLAYING"
+                mc.status.current_time = 100.0
+                mc.status.duration = 1000.0
+
+                executed: list[float] = []
+                ctrl.session = SimpleNamespace(
+                    mc=mc,
+                    generated_temp_files=[],
+                    get_position_duration_state=lambda: (mc.status.current_time, mc.status.duration, mc.status.player_state),
+                    seek_to_position=lambda target: executed.append(target),
+                    check_subtitle_fetch_diagnostic=lambda: None,
+                )
+
+                ctrl.seek_relative(30.0)
+                ctrl.seek_relative(30.0)
+                ctrl.seek_relative(-10.0)
+
+                state, pos, _ = ctrl.poll_playback()
+                self.assertEqual(state, "SEEKING")
+                self.assertAlmostEqual(pos, 150.0)
+
+                gate.set()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not executed:
+                    time.sleep(0.02)
+                self.assertEqual(executed, [150.0])
+            finally:
+                gate.set()
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,16 @@ class CastController:
         self._closing = False
         self._last_status_poll = 0.0
 
+        # Optimistic seek target lock prevents slider/time snapping back while TV loads the new position
+        self._seek_lock = threading.Lock()
+        self._seek_seq = 0
+        self._pending_seek_target: float | None = None
+        self._pending_seek_origin: float = 0.0
+        self._pending_seek_deadline: float = 0.0
+        self._pending_seek_done_at: float | None = None
+        self._pending_seek_status_ts: Any = None
+        self._seek_in_flight = False
+
         self._cast_actor = SingleWriterExecutor(name="gui-cast-actor")
 
     def _on_log_message(self, msg: str) -> None:
@@ -349,6 +359,7 @@ class CastController:
             self.audio_manager = None
 
         self._audio_swap_in_flight = False
+        self._clear_pending_seek()
         old_session = self.session
         if old_session is not None:
             files_to_purge.extend(old_session.generated_temp_files)
@@ -853,32 +864,82 @@ class CastController:
 
         self._submit_cast_action("play/pause", task)
 
-    def seek_to(self, target_sec: float) -> None:
+    def _clear_pending_seek(self) -> None:
+        with self._seek_lock:
+            self._seek_seq += 1
+            self._pending_seek_target = None
+            self._seek_in_flight = False
+            self._pending_seek_done_at = None
+
+    def get_pending_seek_target(self) -> float | None:
+        with self._seek_lock:
+            return self._pending_seek_target
+
+    def _begin_seek(self, *, target_sec: float | None = None, delta_sec: float | None = None) -> None:
         sess = self.session
         if sess is None:
             return
         gen = self._cast_generation
+        label = f"seek {delta_sec:+.0f}s" if delta_sec is not None else "seek"
+
+        with self._seek_lock:
+            base_pos, dur, _ = sess.get_position_duration_state()
+            if dur is None and self.media_info is not None:
+                dur = self.media_info.duration
+            if delta_sec is not None:
+                anchor = self._pending_seek_target if self._pending_seek_target is not None else base_pos
+                raw_target = anchor + float(delta_sec)
+            else:
+                raw_target = float(target_sec or 0.0)
+
+            clamped = max(0.0, raw_target)
+            if dur is not None and dur > 0:
+                clamped = min(dur, clamped)
+
+            # Preserve the pre-burst origin if user is rapidly stepping while a seek is already pending
+            if self._pending_seek_target is None:
+                self._pending_seek_origin = base_pos
+            self._seek_seq += 1
+            seq = self._seek_seq
+            self._pending_seek_target = clamped
+            self._pending_seek_deadline = time.monotonic() + 12.0
+            self._pending_seek_done_at = None
+            self._seek_in_flight = True
+            self._pending_seek_status_ts = getattr(getattr(sess.mc, "status", None), "last_updated", None)
 
         def task() -> None:
             if gen != self._cast_generation or self._closing:
                 return
-            sess.seek_to_position(target_sec)
+            with self._seek_lock:
+                # Latest-wins coalescing: skip older queued seeks superseded by a newer target
+                if seq != self._seek_seq:
+                    return
+                target_now = self._pending_seek_target
+            if target_now is None:
+                return
+            try:
+                sess.seek_to_position(target_now)
+            except Exception:
+                with self._seek_lock:
+                    if seq == self._seek_seq:
+                        self._pending_seek_target = None
+                        self._seek_in_flight = False
+                        self._pending_seek_done_at = None
+                raise
+            finally:
+                with self._seek_lock:
+                    if seq == self._seek_seq:
+                        self._seek_in_flight = False
+                        if self._pending_seek_done_at is None:
+                            self._pending_seek_done_at = time.monotonic()
 
-        self._submit_cast_action("seek", task)
+        self._submit_cast_action(label, task)
+
+    def seek_to(self, target_sec: float) -> None:
+        self._begin_seek(target_sec=target_sec)
 
     def seek_relative(self, delta_sec: float) -> None:
-        sess = self.session
-        if sess is None:
-            return
-        gen = self._cast_generation
-
-        def task() -> None:
-            if gen != self._cast_generation or self._closing:
-                return
-            pos, _, _ = sess.get_position_duration_state()
-            sess.seek_to_position(pos + delta_sec)
-
-        self._submit_cast_action(f"seek {delta_sec:+.0f}s", task)
+        self._begin_seek(delta_sec=delta_sec)
 
     def set_volume(self, level_pct: float) -> None:
         cast_obj = self.active_cast
@@ -955,7 +1016,54 @@ class CastController:
             self._cast_actor.submit(lambda: sess.mc.update_status())
 
         pos, dur, state = sess.get_position_duration_state()
-        return state, pos, dur
+        return self._resolve_pending_seek(pos, state, dur, sess.mc)
+
+    def _resolve_pending_seek(
+        self,
+        raw_pos: float,
+        raw_state: str,
+        dur: float | None,
+        mc: Any,
+    ) -> tuple[str, float, float | None]:
+        """Hold the intended seek target until the TV catches up (or times out), avoiding UI snap-back."""
+        with self._seek_lock:
+            target = self._pending_seek_target
+            if target is None:
+                return raw_state, raw_pos, dur
+            now = time.monotonic()
+            if now >= self._pending_seek_deadline:
+                self._pending_seek_target = None
+                self._seek_in_flight = False
+                return raw_state, raw_pos, dur
+            if self._seek_in_flight:
+                return "SEEKING", target, dur
+
+            done_at = self._pending_seek_done_at or now
+            origin = self._pending_seek_origin
+            status_ts = getattr(getattr(mc, "status", None), "last_updated", None)
+            fresh_status = status_ts != self._pending_seek_status_ts
+
+            arrived = False
+            if raw_state in ("PLAYING", "PAUSED"):
+                delta = abs(target - origin)
+                tol = max(2.0, min(8.0, delta * 0.45)) if delta > 0.5 else 2.0
+                moved_toward = (
+                    (delta < 1.0)
+                    or (target > origin and raw_pos >= origin + min(1.5, delta * 0.4))
+                    or (target < origin and raw_pos <= origin - min(1.5, delta * 0.4))
+                )
+                if abs(raw_pos - target) <= tol and moved_toward and (fresh_status or (now - done_at) >= 0.4):
+                    arrived = True
+                elif (now - done_at) >= 3.0 and moved_toward:
+                    arrived = True
+                elif (now - done_at) >= 5.0:
+                    arrived = True
+
+            if arrived:
+                self._pending_seek_target = None
+                self._pending_seek_done_at = None
+                return raw_state, raw_pos, dur
+            return "SEEKING", target, dur
 
     def close(self) -> None:
         self._closing = True

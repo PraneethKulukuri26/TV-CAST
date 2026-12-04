@@ -47,6 +47,8 @@ class CastRemoteGUI:
 
         self.ctrl = controller or CastController()
         self._user_dragging_slider = False
+        self._seek_preview_sec: float | None = None
+        self._seek_debounce_id: str | None = None
         self._suppress_track_callbacks = False
         self._suppress_volume_callbacks = False
         self._vol_after_id: str | None = None
@@ -311,6 +313,7 @@ class CastRemoteGUI:
             highlightthickness=0,
             activebackground=ACCENT,
             sliderrelief="flat",
+            command=self._on_slider_motion,
         )
         self.seek_scale.pack(fill="x", pady=(8, 6))
         self.seek_scale.bind("<ButtonPress-1>", self._on_slider_press)
@@ -321,14 +324,14 @@ class CastRemoteGUI:
 
         left_btns = tk.Frame(btn_row, bg=CARD_BG)
         left_btns.pack(side="left")
-        make_button(left_btns, "-30s", lambda: self.ctrl.seek_relative(-30)).pack(side="left", padx=(0, 4))
-        make_button(left_btns, "-5s", lambda: self.ctrl.seek_relative(-5)).pack(side="left", padx=(0, 4))
+        make_button(left_btns, "-30s", lambda: self.seek_relative(-30)).pack(side="left", padx=(0, 4))
+        make_button(left_btns, "-5s", lambda: self.seek_relative(-5)).pack(side="left", padx=(0, 4))
         self.play_pause_btn = make_button(
             left_btns, "Play / Pause", self.ctrl.toggle_play_pause, bg=ACCENT, fg="#ffffff", width=13
         )
         self.play_pause_btn.pack(side="left", padx=(0, 4))
-        make_button(left_btns, "+5s", lambda: self.ctrl.seek_relative(5)).pack(side="left", padx=(0, 4))
-        make_button(left_btns, "+30s", lambda: self.ctrl.seek_relative(30)).pack(side="left", padx=(0, 12))
+        make_button(left_btns, "+5s", lambda: self.seek_relative(5)).pack(side="left", padx=(0, 4))
+        make_button(left_btns, "+30s", lambda: self.seek_relative(30)).pack(side="left", padx=(0, 12))
 
         ttk.Label(left_btns, text="Jump:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
         jump_entry = tk.Entry(
@@ -448,11 +451,13 @@ class CastRemoteGUI:
                 if self.ctrl.session and self.ctrl.session.active_audio:
                     self.remux_status_var.set(f"Playing: {self.ctrl.session.active_audio.label}")
             elif kind == "cast_failed":
+                self._cancel_seek_preview()
                 self.state_var.set("ERROR")
                 self.remux_progress["value"] = 0
                 self.remux_status_var.set("")
                 messagebox.showerror("Cast Failed", str(payload))
             elif kind == "session_ended":
+                self._cancel_seek_preview()
                 self.state_var.set("IDLE")
                 self.time_var.set("00:00 / 00:00")
                 self.seek_slider_var.set(0.0)
@@ -489,12 +494,15 @@ class CastRemoteGUI:
                     self._suppress_track_callbacks = False
         self.root.after(120, self._poll_ui_queue)
 
-    def _poll_playback_state(self) -> None:
-        if self._closing:
-            return
-        state, pos, dur = self.ctrl.poll_playback()
+    def _apply_playback_display(self, state: str, pos: float, dur: float | None) -> None:
         self._current_duration = dur
         self.state_var.set(state)
+        if state == "SEEKING":
+            self.state_badge.configure(bg="#1f4e79", fg="#ffffff")
+        elif state == "PLAYING":
+            self.state_badge.configure(bg="#1f3b2c", fg="#7ee787")
+        else:
+            self.state_badge.configure(bg="#252e42", fg=FG)
         self.time_var.set(f"{format_seconds(pos)} / {format_seconds(dur)}")
         if dur and dur > 0:
             self.seek_scale.configure(state="normal", to=dur)
@@ -502,6 +510,13 @@ class CastRemoteGUI:
                 self.seek_slider_var.set(pos)
         else:
             self.seek_scale.configure(state="disabled")
+
+    def _poll_playback_state(self) -> None:
+        if self._closing:
+            return
+        state, pos, dur = self.ctrl.poll_playback()
+        if not self._user_dragging_slider and self._seek_preview_sec is None:
+            self._apply_playback_display(state, pos, dur)
         self.root.after(500, self._poll_playback_state)
 
     # ------------------------------------------------------------------
@@ -853,8 +868,10 @@ class CastRemoteGUI:
         self.ctrl.start_cast(req)
 
     def stop_cast(self) -> None:
+        self._cancel_seek_preview()
         self.ctrl.stop_cast(disconnect_tv=True, blocking=False)
         self.state_var.set("IDLE")
+        self.state_badge.configure(bg="#252e42", fg=FG)
         self.time_var.set("00:00 / 00:00")
         self.seek_slider_var.set(0.0)
         self._current_duration = None
@@ -914,6 +931,43 @@ class CastRemoteGUI:
 
         self._delay_after_id = self.root.after(250, flush_delay)
 
+    def _cancel_seek_preview(self) -> None:
+        if self._seek_debounce_id is not None:
+            self.root.after_cancel(self._seek_debounce_id)
+            self._seek_debounce_id = None
+        self._seek_preview_sec = None
+        self._user_dragging_slider = False
+
+    def seek_relative(self, delta_sec: float) -> None:
+        sess = self.ctrl.session
+        if sess is None:
+            return
+        dur = self._current_duration or (self.ctrl.media_info.duration if self.ctrl.media_info else None)
+        if self._seek_preview_sec is not None:
+            anchor = self._seek_preview_sec
+        else:
+            pending = self.ctrl.get_pending_seek_target()
+            anchor = pending if pending is not None else float(self.seek_slider_var.get())
+        target = max(0.0, anchor + delta_sec)
+        if dur and dur > 0:
+            target = min(dur, target)
+        self._seek_preview_sec = target
+        self._apply_playback_display("SEEKING", target, dur)
+
+        if self._seek_debounce_id is not None:
+            self.root.after_cancel(self._seek_debounce_id)
+
+        def flush_seek() -> None:
+            self._seek_debounce_id = None
+            t = self._seek_preview_sec
+            self._seek_preview_sec = None
+            if t is not None and self.ctrl.session is not None:
+                self.ctrl.seek_to(t)
+                state, pos, d = self.ctrl.poll_playback()
+                self._apply_playback_display(state, pos, d)
+
+        self._seek_debounce_id = self.root.after(180, flush_seek)
+
     def seek_exact(self) -> None:
         if self.ctrl.session is None:
             return
@@ -921,16 +975,32 @@ class CastRemoteGUI:
         if target is None:
             messagebox.showwarning("Invalid Time", "Enter seconds (e.g. 120) or MM:SS (e.g. 02:30).")
             return
+        self._cancel_seek_preview()
         self.ctrl.seek_to(target)
+        state, pos, dur = self.ctrl.poll_playback()
+        self._apply_playback_display(state, pos, dur)
+
+    def _on_slider_motion(self, val: str) -> None:
+        if not self._user_dragging_slider:
+            return
+        try:
+            pos = float(val)
+        except ValueError:
+            return
+        self.time_var.set(f"{format_seconds(pos)} / {format_seconds(self._current_duration)}")
 
     def _on_slider_press(self, _event: tk.Event) -> None:
+        self._cancel_seek_preview()
         self._user_dragging_slider = True
 
     def _on_slider_release(self, _event: tk.Event) -> None:
         self._user_dragging_slider = False
         if self.ctrl.session is None or not self._current_duration or self._current_duration <= 0:
             return
-        self.ctrl.seek_to(float(self.seek_slider_var.get()))
+        target = float(self.seek_slider_var.get())
+        self.ctrl.seek_to(target)
+        state, pos, dur = self.ctrl.poll_playback()
+        self._apply_playback_display(state, pos, dur)
 
     def _on_volume_change(self, val: str) -> None:
         if self._suppress_volume_callbacks or self.ctrl.active_cast is None:
