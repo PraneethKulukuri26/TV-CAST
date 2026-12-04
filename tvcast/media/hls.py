@@ -129,7 +129,7 @@ class HlsStreamManager:
             cmd.extend(["-c:v", "copy"])
 
         if transcode_to_aac or need_v_transcode:
-            cmd.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+            cmd.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k", "-ar", "48000"])
         else:
             cmd.extend(["-c:a", "copy"])
 

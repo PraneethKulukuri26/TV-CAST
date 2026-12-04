@@ -54,14 +54,26 @@ def detect_best_h264_encoder(ffmpeg_bin: str | None, log: VerboseLogger | None =
 
 
 def encoder_args(encoder: str) -> list[str]:
-    """Return fast FFmpeg video encoding arguments for the chosen H.264 encoder."""
+    """Return fast streaming-friendly FFmpeg H.264 encoding arguments with VBV rate cap."""
     if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "23", "-pix_fmt", "yuv420p"]
+        return [
+            "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24",
+            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
+        ]
     if encoder == "h264_qsv":
-        return ["-c:v", "h264_qsv", "-global_quality", "23", "-pix_fmt", "yuv420p"]
+        return [
+            "-c:v", "h264_qsv", "-global_quality", "24",
+            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
+        ]
     if encoder == "h264_amf":
-        return ["-c:v", "h264_amf", "-quality", "speed", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+        return [
+            "-c:v", "h264_amf", "-quality", "speed",
+            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
+        ]
+    return [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
+    ]
 
 
 def estimate_encode_minutes(duration_sec: float | None, encoder: str) -> tuple[int, int]:

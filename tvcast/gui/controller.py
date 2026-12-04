@@ -339,7 +339,13 @@ class CastController:
             except OSError:
                 pass
 
-    def stop_cast(self, *, disconnect_tv: bool = True, blocking: bool = False) -> None:
+    def stop_cast(
+        self,
+        *,
+        disconnect_tv: bool = True,
+        stop_playback: bool = True,
+        blocking: bool = False,
+    ) -> None:
         """Cancel active tasks immediately and tear down Cast/server off the UI thread."""
         self._cast_generation += 1
         if self._session_token is not None:
@@ -380,7 +386,7 @@ class CastController:
 
         def cleanup() -> None:
             self._teardown_resources(
-                stop_playback=True,
+                stop_playback=stop_playback,
                 disconnect_cast=disconnect_tv,
                 stop_server=disconnect_tv,
                 cast_obj=cast_obj,
@@ -417,7 +423,12 @@ class CastController:
         )
 
         # Cancel previous session prep/streaming, preserving live TV socket if same device
-        self.stop_cast(disconnect_tv=not same_live_tv, blocking=False)
+        # Skip async mc.stop() when switching videos on the same live TV so it cannot race play_media()
+        self.stop_cast(
+            disconnect_tv=not same_live_tv,
+            stop_playback=not same_live_tv,
+            blocking=False,
+        )
         if not info.is_remote:
             self._ensure_temp_dir_space(info.path)
 
