@@ -26,6 +26,7 @@ cast_tmp_*.mp4
 *.tmp
 *.log
 logs/
+diagnostics/
 
 # Local state / config (for Step 2)
 .cast_state.json
