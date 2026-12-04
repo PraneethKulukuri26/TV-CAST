@@ -10,7 +10,7 @@ import sys
 import threading
 
 from flask import Flask, Response, request
-from werkzeug.serving import ThreadedWSGIServer
+from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 
 from tvcast.logging_utils import VerboseLogger, get_content_type
 from tvcast.media.subtitles import SubtitleManager
@@ -48,10 +48,19 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | N
     return (start, end)
 
 
+class _KeepAliveWSGIRequestHandler(WSGIRequestHandler):
+    """HTTP/1.1 persistent connection handler with TCP_NODELAY and socket timeout."""
+
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+    disable_nagle_algorithm = True
+
+
 class _ExclusiveThreadedWSGIServer(ThreadedWSGIServer):
     """ThreadedWSGIServer that refuses silent Windows SO_REUSEADDR port hijacking."""
 
     allow_reuse_address = False
+    daemon_threads = True
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -114,7 +123,12 @@ class MediaServer:
         self._thread: threading.Thread | None = None
         if bind_socket:
             self.port = _find_free_port(port, log)
-            self._server = _ExclusiveThreadedWSGIServer("0.0.0.0", self.port, self._app)
+            self._server = _ExclusiveThreadedWSGIServer(
+                "0.0.0.0",
+                self.port,
+                self._app,
+                handler=_KeepAliveWSGIRequestHandler,
+            )
             self._thread = threading.Thread(
                 target=self._server.serve_forever, name="media-http-server", daemon=True
             )
@@ -188,6 +202,7 @@ class MediaServer:
                 if byte_range is None:
                     resp = Response(status=416)
                     resp.headers["Content-Range"] = f"bytes */{file_size}"
+                    resp.headers["Content-Length"] = "0"
                     resp.headers["Accept-Ranges"] = "bytes"
                     self._record_request(client_ip, request.method, "/video", range_hdr, 416)
                     return resp

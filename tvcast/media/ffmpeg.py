@@ -12,6 +12,7 @@ import uuid
 from typing import Callable
 
 from tvcast.concurrency import CancellationToken, CancelledError, popen_subprocess, run_subprocess
+from tvcast.config import DEFAULT_MAX_BITRATE_MBPS
 from tvcast.logging_utils import VerboseLogger, format_seconds
 
 
@@ -53,27 +54,21 @@ def detect_best_h264_encoder(ffmpeg_bin: str | None, log: VerboseLogger | None =
     return "libx264"
 
 
-def encoder_args(encoder: str) -> list[str]:
+_ENCODER_BASE_ARGS: dict[str, list[str]] = {
+    "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24"],
+    "h264_qsv": ["-c:v", "h264_qsv", "-global_quality", "24"],
+    "h264_amf": ["-c:v", "h264_amf", "-quality", "speed"],
+    "libx264": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"],
+}
+
+
+def encoder_args(encoder: str, max_bitrate_mbps: float = DEFAULT_MAX_BITRATE_MBPS) -> list[str]:
     """Return fast streaming-friendly FFmpeg H.264 encoding arguments with VBV rate cap."""
-    if encoder == "h264_nvenc":
-        return [
-            "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24",
-            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_qsv":
-        return [
-            "-c:v", "h264_qsv", "-global_quality", "24",
-            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_amf":
-        return [
-            "-c:v", "h264_amf", "-quality", "speed",
-            "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
-        ]
-    return [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p",
-    ]
+    base = _ENCODER_BASE_ARGS.get(encoder, _ENCODER_BASE_ARGS["libx264"])
+    rate = max(1.0, float(max_bitrate_mbps))
+    maxrate = f"{rate:g}M"
+    bufsize = f"{rate * 2:g}M"
+    return [*base, "-maxrate", maxrate, "-bufsize", bufsize, "-pix_fmt", "yuv420p"]
 
 
 def estimate_encode_minutes(duration_sec: float | None, encoder: str) -> tuple[int, int]:
@@ -99,6 +94,7 @@ def run_ffmpeg_conversion(
     burn_text_sub_path: Path | None = None,
     temp_dir: Path | None = None,
     duration_sec: float | None = None,
+    max_bitrate_mbps: float = DEFAULT_MAX_BITRATE_MBPS,
     progress_callback: Callable[[int, str], None] | None = None,
     log: VerboseLogger | None = None,
     token: CancellationToken | None = None,
@@ -134,7 +130,7 @@ def run_ffmpeg_conversion(
             f"{vf_chain}[v]",
             "-map", "[v]",
             "-map", f"0:a:{audio_ordinal}?",
-            *encoder_args(enc),
+            *encoder_args(enc, max_bitrate_mbps=max_bitrate_mbps),
             "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
     elif burn_text_sub_path is not None:
@@ -152,7 +148,7 @@ def run_ffmpeg_conversion(
             "-vf", vf,
             "-map", f"0:{video_stream_index}",
             "-map", f"0:a:{audio_ordinal}?",
-            *encoder_args(enc),
+            *encoder_args(enc, max_bitrate_mbps=max_bitrate_mbps),
             "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
     elif remux_only:
@@ -167,7 +163,7 @@ def run_ffmpeg_conversion(
             cmd.extend(["-vf", even_scale])
         cmd.extend([
             "-map", f"0:{video_stream_index}", "-map", f"0:a:{audio_ordinal}?", "-sn",
-            *encoder_args(enc),
+            *encoder_args(enc, max_bitrate_mbps=max_bitrate_mbps),
             "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
 

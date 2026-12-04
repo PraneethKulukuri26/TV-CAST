@@ -348,6 +348,62 @@ class GuiControllerTests(unittest.TestCase):
                 gate.set()
                 ctrl.close()
 
+    def test_poll_playback_reports_receiver_drop_with_last_position(self) -> None:
+        from tvcast.cast.tracker import CastEventTracker
+        from tvcast.logging_utils import VerboseLogger
+        from tvcast.models import SessionState
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctrl = CastController(temp_dir=root / "t", state_file=root / "s.json", log_dir=root)
+            try:
+                log = VerboseLogger(verbose=False, print_to_stdout=False)
+                tr = CastEventTracker(log)
+                tr.begin_load("http://192.168.1.2:8765/hls/s1/index.m3u8?load=1", old_session_id=None)
+                tr.new_media_status(SimpleNamespace(
+                    player_state="PLAYING", idle_reason=None, current_time=267.5, duration=-1,
+                    content_id="http://192.168.1.2:8765/hls/s1/index.m3u8?load=1",
+                    media_session_id=4, current_subtitle_tracks=[], subtitle_tracks=[],
+                ))
+                mc = FakeMC()
+                mc.status.player_state = "PLAYING"
+                mc.status.current_time = 267.5
+                ctrl.tracker = tr
+                ctrl.state = SessionState.PLAYING
+                ctrl.session = SimpleNamespace(
+                    mc=mc,
+                    generated_temp_files=[],
+                    get_position_duration_state=lambda: (mc.status.current_time, 9000.0, mc.status.player_state),
+                    check_subtitle_fetch_diagnostic=lambda: None,
+                )
+
+                # Record last known active position before drop
+                st0, pos0, _ = ctrl.poll_playback()
+                self.assertEqual(st0, "PLAYING")
+                self.assertAlmostEqual(pos0, 267.5)
+
+                # Simulate TV receiver reset past grace window
+                mc.status.player_state = "UNKNOWN"
+                mc.status.current_time = 0.0
+                tr.new_media_status(SimpleNamespace(
+                    player_state="UNKNOWN", idle_reason=None, current_time=0.0, duration=None,
+                    content_id=None, media_session_id=None, current_subtitle_tracks=[], subtitle_tracks=[],
+                ))
+                tr.receiver_idle_since = time.monotonic() - 10.0
+
+                st1, pos1, _ = ctrl.poll_playback()
+                self.assertEqual(st1, "DROPPED")
+                self.assertAlmostEqual(pos1, 267.5)
+
+                events = []
+                while not ctrl.ui_queue.empty():
+                    events.append(ctrl.ui_queue.get_nowait())
+                dropped = [payload for kind, payload in events if kind == "cast_dropped"]
+                self.assertEqual(len(dropped), 1)
+                self.assertAlmostEqual(dropped[0][1], 267.5)
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

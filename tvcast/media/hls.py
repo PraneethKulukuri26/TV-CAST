@@ -9,7 +9,7 @@ import threading
 import time
 
 from tvcast.concurrency import CancellationToken, CancelledError, popen_subprocess
-from tvcast.config import DEFAULT_HLS_SEGMENT_SEC, SAFE_VIDEO_CODECS
+from tvcast.config import DEFAULT_HLS_SEGMENT_SEC, DEFAULT_MAX_BITRATE_MBPS, SAFE_VIDEO_CODECS
 from tvcast.logging_utils import VerboseLogger, get_free_disk_bytes
 from tvcast.media.ffmpeg import detect_best_h264_encoder, encoder_args
 from tvcast.models import AudioTrack, MediaInfo
@@ -27,6 +27,7 @@ class HlsStreamManager:
         log: VerboseLogger,
         segment_sec: int = DEFAULT_HLS_SEGMENT_SEC,
         force_video_transcode: bool = False,
+        max_bitrate_mbps: float = DEFAULT_MAX_BITRATE_MBPS,
     ) -> None:
         self.src_path = src_path
         self.info = info
@@ -36,32 +37,46 @@ class HlsStreamManager:
         self.log = log
         self.segment_sec = segment_sec
         self.force_video_transcode = force_video_transcode
+        self.max_bitrate_mbps = max_bitrate_mbps
 
         self._lock = threading.Lock()
         self._active_token: CancellationToken | None = None
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._stream_seq = 0
+        self._current_stream_id: str | None = None
         self.last_error: str | None = None
 
     def stop(self, purge_files: bool = False) -> None:
         with self._lock:
             tok = self._active_token
             self._active_token = None
+            if purge_files:
+                self._current_stream_id = None
         if tok is not None:
             tok.cancel()
         if purge_files and self.hls_root.exists():
             shutil.rmtree(self.hls_root, ignore_errors=True)
 
-    def _purge_old_streams(self, keep_stream_id: str | None = None) -> None:
-        """Delete previous HLS stream directories (e.g. s1 when starting s2) to reclaim disk space."""
+    def purge_old_streams(self, keep_stream_ids: str | set[str] | None = None) -> None:
+        """Delete previous HLS stream directories except those in keep_stream_ids."""
         if not self.hls_root.is_dir():
             return
+        if keep_stream_ids is None:
+            keep_set: set[str] = set()
+        elif isinstance(keep_stream_ids, str):
+            keep_set = {keep_stream_ids}
+        else:
+            keep_set = keep_stream_ids
         try:
             for entry in self.hls_root.iterdir():
-                if entry.is_dir() and entry.name != keep_stream_id:
+                if entry.is_dir() and entry.name not in keep_set:
                     shutil.rmtree(entry, ignore_errors=True)
         except OSError:
             pass
+
+    def _purge_old_streams(self, keep_stream_id: str | None = None) -> None:
+        """Backward-compatible wrapper for purge_old_streams."""
+        self.purge_old_streams(keep_stream_id)
 
     def start_stream(
         self,
@@ -70,6 +85,7 @@ class HlsStreamManager:
         start_time_sec: float = 0.0,
         ready_timeout: float = 10.0,
         token: CancellationToken | None = None,
+        defer_purge: bool = False,
     ) -> tuple[str, Path]:
         """Start an HLS stream at start_time_sec and wait until the first segment is ready."""
         if not self.ffmpeg_bin:
@@ -81,14 +97,20 @@ class HlsStreamManager:
         self.stop()
         local_tok = CancellationToken(parent=token)
         with self._lock:
+            prev_stream_id = self._current_stream_id
             self._stream_seq += 1
             stream_id = f"s{self._stream_seq}"
+            self._current_stream_id = stream_id
             self._active_token = local_tok
             self.last_error = None
 
         self.hls_root.mkdir(parents=True, exist_ok=True)
-        self._purge_old_streams(keep_stream_id=stream_id)
+        keep_ids = {stream_id, prev_stream_id} if (defer_purge and prev_stream_id) else {stream_id}
+        self.purge_old_streams(keep_ids)
         free_bytes = get_free_disk_bytes(self.hls_root)
+        if free_bytes < 512 * 1024**2 and len(keep_ids) > 1:
+            self.purge_old_streams({stream_id})
+            free_bytes = get_free_disk_bytes(self.hls_root)
         if free_bytes < 256 * 1024**2:
             raise RuntimeError(
                 f"Insufficient free disk space in {self.hls_root} ({free_bytes // (1024**2)} MB free); "
@@ -123,7 +145,7 @@ class HlsStreamManager:
             w, h = self.info.width, self.info.height
             if w is None or h is None or (w % 2 != 0) or (h % 2 != 0):
                 cmd.extend(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-            cmd.extend(encoder_args(enc))
+            cmd.extend(encoder_args(enc, max_bitrate_mbps=self.max_bitrate_mbps))
             cmd.extend(["-g", "48", "-keyint_min", "48", "-sc_threshold", "0"])
         else:
             cmd.extend(["-c:v", "copy"])

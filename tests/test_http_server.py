@@ -90,6 +90,45 @@ class HttpServerTests(unittest.TestCase):
             # Stop before start must not hang
             srv.stop()
 
+    def test_http11_keep_alive_reuses_connection(self) -> None:
+        import http.client
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "sample.mp4"
+            vid.write_bytes(b"0123456789ABCDEF")
+            hls_dir = root / "hls" / "s1"
+            hls_dir.mkdir(parents=True)
+            (hls_dir / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nseg_00000.ts\n", encoding="utf-8")
+            (hls_dir / "seg_00000.ts").write_bytes(b"TSDATA")
+
+            log = VerboseLogger(verbose=False, print_to_stdout=False)
+            srv = MediaServer(vid, 18765, log, hls_root=root / "hls", bind_socket=True)
+            srv.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+                try:
+                    conn.request("GET", "/hls/s1/index.m3u8")
+                    r1 = conn.getresponse()
+                    b1 = r1.read()
+                    self.assertEqual(r1.version, 11)
+                    self.assertEqual(r1.status, 200)
+                    self.assertIn(b"#EXTM3U", b1)
+
+                    # Same HTTPConnection must stay open and serve next segment
+                    sock_before = conn.sock
+                    conn.request("GET", "/hls/s1/seg_00000.ts")
+                    r2 = conn.getresponse()
+                    b2 = r2.read()
+                    self.assertIs(conn.sock, sock_before)
+                    self.assertEqual(r2.version, 11)
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(b2, b"TSDATA")
+                finally:
+                    conn.close()
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

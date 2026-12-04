@@ -21,7 +21,13 @@ from tvcast.cast.discovery import (
 from tvcast.cast.session import PlaybackSession, get_position_and_duration
 from tvcast.cast.tracker import CastEventTracker
 from tvcast.concurrency import CancellationToken, CancelledError, SingleWriterExecutor
-from tvcast.config import DEFAULT_HTTP_PORT, SAFE_AUDIO_CODECS, SAFE_PIX_FMTS, SAFE_VIDEO_CODECS
+from tvcast.config import (
+    DEFAULT_HTTP_PORT,
+    DEFAULT_MAX_BITRATE_MBPS,
+    SAFE_AUDIO_CODECS,
+    SAFE_PIX_FMTS,
+    SAFE_VIDEO_CODECS,
+)
 from tvcast.logging_utils import (
     VerboseLogger,
     create_session_log_file,
@@ -62,6 +68,7 @@ class CastStartRequest:
     burn_image_sub: bool = False
     transcode_initial_audio: bool = False
     video_transcode_mode: str = "as_is"  # "as_is", "remux", "copy_aac", "full"
+    max_bitrate_mbps: float = DEFAULT_MAX_BITRATE_MBPS
 
 
 @dataclass
@@ -123,6 +130,7 @@ class CastController:
         self._audio_swap_in_flight = False
         self._closing = False
         self._last_status_poll = 0.0
+        self._last_known_pos = 0.0
 
         # Optimistic seek target lock prevents slider/time snapping back while TV loads the new position
         self._seek_lock = threading.Lock()
@@ -485,6 +493,7 @@ class CastController:
                             burn_sub_ordinal=req.subtitle.sub_ordinal,
                             temp_dir=self.temp_dir,
                             duration_sec=info.duration,
+                            max_bitrate_mbps=req.max_bitrate_mbps,
                             progress_callback=lambda pct, lbl: self.ui_queue.put(("remux_progress", (pct, lbl))),
                             log=self.log,
                             token=token,
@@ -508,6 +517,7 @@ class CastController:
                             height=info.height,
                             temp_dir=self.temp_dir,
                             duration_sec=info.duration,
+                            max_bitrate_mbps=req.max_bitrate_mbps,
                             progress_callback=lambda pct, lbl: self.ui_queue.put(("remux_progress", (pct, lbl))),
                             log=self.log,
                             token=token,
@@ -533,6 +543,7 @@ class CastController:
                     self.log,
                     container_pref=req.container_pref,
                     force_video_transcode=video_transcoded,
+                    max_bitrate_mbps=req.max_bitrate_mbps,
                 )
                 hls_mgr = (
                     HlsStreamManager(
@@ -542,6 +553,7 @@ class CastController:
                         ffmpeg_bin,
                         self.log,
                         force_video_transcode=video_transcoded,
+                        max_bitrate_mbps=req.max_bitrate_mbps,
                     )
                     if (not info.is_remote and req.stream_mode == "hls")
                     else None
@@ -1006,6 +1018,11 @@ class CastController:
 
         sess.check_subtitle_fetch_diagnostic()
 
+        now = time.monotonic()
+        pos, dur, state = sess.get_position_duration_state()
+        if state in ("PLAYING", "PAUSED", "BUFFERING") and pos > 0:
+            self._last_known_pos = pos
+
         tracker = self.tracker
         if tracker is not None:
             if tracker.error_event.is_set() and self.state != SessionState.ERROR:
@@ -1021,12 +1038,28 @@ class CastController:
                 self.ui_queue.put(("session_ended", None))
                 return "IDLE", 0.0, None
 
-        now = time.monotonic()
+            with self._seek_lock:
+                has_pending_seek = self._pending_seek_target is not None
+            if (
+                not has_pending_seek
+                and self.state in (SessionState.PLAYING, SessionState.PAUSED, SessionState.BUFFERING)
+                and hasattr(tracker, "get_drop_reason")
+            ):
+                drop_reason, recheck = tracker.get_drop_reason(now=now)
+                if drop_reason is not None:
+                    last_pos = self._last_known_pos
+                    self.log.info(f"[WARN] {drop_reason}")
+                    self.stop_cast(disconnect_tv=True, blocking=False)
+                    self.ui_queue.put(("cast_dropped", (drop_reason, last_pos)))
+                    return "DROPPED", last_pos, dur
+                if recheck and now - self._last_status_poll >= 2.0:
+                    self._last_status_poll = now
+                    self._cast_actor.submit(lambda: sess.mc.update_status())
+
         if now - self._last_status_poll >= 10.0:
             self._last_status_poll = now
             self._cast_actor.submit(lambda: sess.mc.update_status())
 
-        pos, dur, state = sess.get_position_duration_state()
         return self._resolve_pending_seek(pos, state, dur, sess.mc)
 
     def _resolve_pending_seek(

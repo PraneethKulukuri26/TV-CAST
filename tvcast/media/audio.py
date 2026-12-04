@@ -13,7 +13,7 @@ import time
 from typing import Callable
 
 from tvcast.concurrency import CancellationToken, CancelledError, popen_subprocess, run_subprocess
-from tvcast.config import SAFE_AUDIO_CODECS, SAFE_VIDEO_CODECS
+from tvcast.config import DEFAULT_MAX_BITRATE_MBPS, SAFE_AUDIO_CODECS, SAFE_VIDEO_CODECS
 from tvcast.logging_utils import VerboseLogger, languages_match
 from tvcast.media.ffmpeg import detect_best_h264_encoder, encoder_args
 from tvcast.models import AudioTrack, MediaInfo
@@ -31,6 +31,7 @@ class AudioManager:
         log: VerboseLogger,
         container_pref: str = "auto",
         force_video_transcode: bool = False,
+        max_bitrate_mbps: float = DEFAULT_MAX_BITRATE_MBPS,
     ) -> None:
         self.src_path = src_path
         self.info = info
@@ -39,6 +40,7 @@ class AudioManager:
         self.log = log
         self.container_pref = container_pref
         self.force_video_transcode = force_video_transcode
+        self.max_bitrate_mbps = max_bitrate_mbps
 
         self.cache: dict[tuple[int, str, str], Path] = {}
         self.variant_start_times: dict[Path, float] = {}
@@ -167,7 +169,7 @@ class AudioManager:
             w, h = self.info.width, self.info.height
             if w is None or h is None or (w % 2 != 0) or (h % 2 != 0):
                 cmd.extend(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-            cmd.extend(encoder_args(enc))
+            cmd.extend(encoder_args(enc, max_bitrate_mbps=self.max_bitrate_mbps))
         else:
             cmd.extend(["-c:v", "copy"])
             if container == "mp4" and vcodec in {"hevc", "h265"}:

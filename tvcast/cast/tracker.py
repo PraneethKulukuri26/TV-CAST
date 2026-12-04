@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 from tvcast.logging_utils import VerboseLogger
@@ -32,6 +33,9 @@ class CastEventTracker:
         self._seen_new_load_transition = False
         self._last_active_tracks: list[int] | None = None
         self._expected_track_ids: list[int] | None = None
+        self.connection_status: str = "CONNECTED"
+        self.disconnected_since: float | None = None
+        self.receiver_idle_since: float | None = None
         self._lock = threading.Lock()
 
     def begin_load(self, expected_content_id: str, old_session_id: int | None) -> int:
@@ -45,6 +49,7 @@ class CastEventTracker:
             self.last_error = None
             self._seen_active_playback = False
             self._seen_new_load_transition = False
+            self.receiver_idle_since = None
             return self.load_token
 
     def expect_active_tracks(self, expected_ids: list[int]) -> None:
@@ -101,6 +106,17 @@ class CastEventTracker:
                     self.current_content_id = content_id
                 if session_id is not None:
                     self.current_session_id = session_id
+                if state in ("PLAYING", "PAUSED", "BUFFERING"):
+                    self.receiver_idle_since = None
+            elif (
+                self._seen_active_playback
+                and self.expected_content_id is not None
+                and content_id is None
+                and session_id is None
+                and str(state or "UNKNOWN") == "UNKNOWN"
+            ):
+                if self.connection_status == "CONNECTED" and self.receiver_idle_since is None:
+                    self.receiver_idle_since = time.monotonic()
 
             if state in ("IDLE", "BUFFERING") and matches_expected_url and idle_reason != "INTERRUPTED":
                 self._seen_new_load_transition = True
@@ -143,7 +159,34 @@ class CastEventTracker:
                     self.ended_event.set()
 
     def new_connection_status(self, status: Any) -> None:
-        self.log.debug("CONN", f"connection_status={getattr(status, 'status', status)}")
+        conn = str(getattr(status, "status", status) or "")
+        self.log.debug("CONN", f"connection_status={conn}")
+        with self._lock:
+            self.connection_status = conn
+            if conn in ("LOST", "FAILED"):
+                if self.disconnected_since is None:
+                    self.disconnected_since = time.monotonic()
+            elif conn == "CONNECTED":
+                self.disconnected_since = None
+
+    def get_drop_reason(
+        self,
+        now: float | None = None,
+        disconnect_grace_sec: float = 15.0,
+        idle_grace_sec: float = 6.0,
+    ) -> tuple[str | None, bool]:
+        """Return (drop_reason, needs_status_recheck) if TV unexpectedly disconnected or reset idle."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            if self.disconnected_since is not None and (ts - self.disconnected_since) >= disconnect_grace_sec:
+                return f"TV connection lost for {ts - self.disconnected_since:.0f}s.", False
+            if self.receiver_idle_since is not None and self.connection_status == "CONNECTED":
+                idle_age = ts - self.receiver_idle_since
+                if idle_age >= idle_grace_sec:
+                    return "TV exited playback (connection dropped or receiver reset).", False
+                if idle_age >= 2.0:
+                    return None, True
+            return None, False
 
     def new_launch_error(self, launch_failure: Any) -> None:
         msg = f"Cast launch error: {launch_failure}"

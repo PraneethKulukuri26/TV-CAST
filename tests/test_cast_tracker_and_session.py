@@ -332,6 +332,103 @@ class CastTrackerAndSessionTests(unittest.TestCase):
                 finally:
                     remove_work_temp_dir(work_dir)
 
+    def test_hls_deferred_purge_keeps_previous_until_load_finishes(self) -> None:
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from tvcast.media.hls import HlsStreamManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "clip.mkv"
+            vid.write_bytes(b"1234")
+            a1 = AudioTrack(1, 1, 0, "aac", "eng", None, 2, True, False)
+            info = MediaInfo(
+                path=vid, container_ext="mkv", format_name="matroska", duration=120.0,
+                start_time=0.0, video_codec="h264", video_profile="High", pix_fmt="yuv420p",
+                width=1280, height=720, audio_codec="aac", audio_channels=2, audio_tracks=[a1],
+            )
+            log = VerboseLogger(verbose=False, print_to_stdout=False)
+            hls_mgr = HlsStreamManager(vid, info, root, "ffmpeg", log)
+
+            def fake_popen(cmd, **_kwargs):
+                pl = Path(cmd[-1])
+                pl.parent.mkdir(parents=True, exist_ok=True)
+                (pl.parent / "seg_00000.ts").write_bytes(b"seg")
+                pl.write_text("#EXTM3U\n#EXTINF:2.0,\nseg_00000.ts\n", encoding="utf-8")
+                proc = MagicMock()
+                proc.stdout = None
+                proc.stderr = None
+                proc.poll.return_value = 0
+                proc.returncode = 0
+                proc.wait.return_value = 0
+                return proc
+
+            with patch("tvcast.media.hls.popen_subprocess", side_effect=fake_popen), \
+                 patch("tvcast.media.hls.get_free_disk_bytes", return_value=2 * 1024**3):
+                s1, _ = hls_mgr.start_stream(a1, transcode_to_aac=False, ready_timeout=2.0)
+                self.assertEqual(s1, "s1")
+                s2, p2 = hls_mgr.start_stream(a1, transcode_to_aac=False, ready_timeout=2.0, defer_purge=True)
+                self.assertEqual(s2, "s2")
+                # s1 must remain readable while TV transitions to s2
+                self.assertTrue((hls_mgr.hls_root / "s1").exists())
+
+                tr = CastEventTracker(log)
+                mc = FakeMediaController(tr)
+                sess = PlaybackSession(
+                    mc=mc, media_server=None, tracker=tr, info=info,
+                    sub_manager=SubtitleManager(vid, [], root, None, log),
+                    audio_manager=AudioManager(vid, info, root, None, log),
+                    laptop_ip="192.168.1.2", port=8765, video_title="clip",
+                    active_audio=a1, active_sub=None, burned_subs=False, log=log,
+                    stream_mode="hls", hls_manager=hls_mgr,
+                )
+                ok = sess.load_video(p2, a1, hls_stream_id="s2")
+                self.assertTrue(ok)
+                # After load_video finishes, s1 is purged while s2 remains
+                self.assertFalse((hls_mgr.hls_root / "s1").exists())
+                self.assertTrue((hls_mgr.hls_root / "s2").exists())
+
+    def test_tracker_drop_detection_and_encoder_bitrate_cap(self) -> None:
+        from tvcast.media.ffmpeg import encoder_args
+
+        self.assertIn("2.5M", encoder_args("h264_nvenc", max_bitrate_mbps=2.5))
+        self.assertIn("5M", encoder_args("h264_nvenc", max_bitrate_mbps=2.5))
+        self.assertIn("4M", encoder_args("libx264"))
+
+        log = VerboseLogger(verbose=False, print_to_stdout=False)
+        tr = CastEventTracker(log)
+        tr.begin_load("http://192.168.1.2:8765/hls/s1/index.m3u8?load=1", old_session_id=None)
+        tr.new_media_status(SimpleNamespace(
+            player_state="PLAYING", idle_reason=None, current_time=10.0, duration=-1,
+            content_id="http://192.168.1.2:8765/hls/s1/index.m3u8?load=1",
+            media_session_id=1, current_subtitle_tracks=[], subtitle_tracks=[],
+        ))
+
+        # Transient blip recovered quickly -> no drop reported
+        tr.new_connection_status(SimpleNamespace(status="LOST"))
+        tr.new_connection_status(SimpleNamespace(status="CONNECTED"))
+        tr.new_media_status(SimpleNamespace(
+            player_state="PAUSED", idle_reason=None, current_time=10.0, duration=-1,
+            content_id="http://192.168.1.2:8765/hls/s1/index.m3u8?load=1",
+            media_session_id=1, current_subtitle_tracks=[], subtitle_tracks=[],
+        ))
+        reason, recheck = tr.get_drop_reason(now=1000.0)
+        self.assertIsNone(reason)
+        self.assertFalse(recheck)
+
+        # Receiver reset to UNKNOWN/None while connected -> triggers drop after grace
+        tr.new_media_status(SimpleNamespace(
+            player_state="UNKNOWN", idle_reason=None, current_time=0, duration=None,
+            content_id=None, media_session_id=None, current_subtitle_tracks=[], subtitle_tracks=[],
+        ))
+        start_ts = tr.receiver_idle_since
+        self.assertIsNotNone(start_ts)
+        reason_early, recheck_early = tr.get_drop_reason(now=start_ts + 2.5, idle_grace_sec=6.0)
+        self.assertIsNone(reason_early)
+        self.assertTrue(recheck_early)
+        reason_late, _ = tr.get_drop_reason(now=start_ts + 6.5, idle_grace_sec=6.0)
+        self.assertIsNotNone(reason_late)
+
 
 if __name__ == "__main__":
     unittest.main()

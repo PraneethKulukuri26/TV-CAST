@@ -330,29 +330,34 @@ class PlaybackSession:
             self.load_sub_requests_baseline = (
                 self.media_server.sub_request_count if self.media_server else 0
             )
-            self.mc.play_media(
-                video_url,
-                content_type,
-                title=self.video_title,
-                current_time=effective_current_time,
-                autoplay=autoplay,
-                stream_type="BUFFERED",
-                media_info=media_info or None,
-            )
-            self._wait_active_or_error(timeout=15.0)
+            try:
+                self.mc.play_media(
+                    video_url,
+                    content_type,
+                    title=self.video_title,
+                    current_time=effective_current_time,
+                    autoplay=autoplay,
+                    stream_type="BUFFERED",
+                    media_info=media_info or None,
+                )
+                self._wait_active_or_error(timeout=15.0)
 
-            deadline = time.monotonic() + wait_timeout
-            while time.monotonic() < deadline:
-                if self.cancel_token is not None and self.cancel_token.is_cancelled:
-                    return False
-                if self.tracker.playing_event.wait(timeout=0.35):
-                    break
-                if self.tracker.error_event.is_set():
-                    break
-                try:
-                    self.mc.update_status()
-                except Exception:
-                    pass
+                deadline = time.monotonic() + wait_timeout
+                while time.monotonic() < deadline:
+                    if self.cancel_token is not None and self.cancel_token.is_cancelled:
+                        return False
+                    if self.tracker.playing_event.wait(timeout=0.35):
+                        break
+                    if self.tracker.error_event.is_set():
+                        break
+                    try:
+                        self.mc.update_status()
+                    except Exception:
+                        pass
+            finally:
+                # Reclaim any previous HLS stream directory only once the TV has transitioned off it
+                if hls_stream_id is not None and self.hls_manager is not None:
+                    self.hls_manager.purge_old_streams(hls_stream_id)
 
             if not self.tracker.playing_event.is_set():
                 return False
@@ -658,6 +663,7 @@ class PlaybackSession:
                     transcode_to_aac=transcode_aac,
                     start_time_sec=target,
                     token=self.cancel_token,
+                    defer_purge=True,
                 )
                 self.hls_base_offset_sec = target
                 self.load_video(playlist, self.active_audio, current_time=0.0, hls_stream_id=new_sid)
@@ -700,6 +706,7 @@ class PlaybackSession:
                     transcode_to_aac=transcode_aac,
                     start_time_sec=abs_pos,
                     token=self.cancel_token,
+                    defer_purge=True,
                 )
                 self.hls_base_offset_sec = abs_pos
                 prev_audio = self.active_audio

@@ -8,7 +8,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
-from tvcast.config import DEFAULT_HTTP_PORT, SAFE_AUDIO_CODECS, SAFE_PIX_FMTS, SAFE_VIDEO_CODECS
+from tvcast.config import (
+    DEFAULT_HTTP_PORT,
+    DEFAULT_MAX_BITRATE_MBPS,
+    QUALITY_PRESETS,
+    SAFE_AUDIO_CODECS,
+    SAFE_PIX_FMTS,
+    SAFE_VIDEO_CODECS,
+)
 from tvcast.gui.controller import CastController, CastStartRequest, PromptRequest
 from tvcast.gui.theme import (
     BG,
@@ -67,6 +74,7 @@ class CastRemoteGUI:
         self.port_var = tk.StringVar(value=str(DEFAULT_HTTP_PORT))
         self.container_var = tk.StringVar(value="auto")
         self.stream_mode_var = tk.StringVar(value="file")
+        self.quality_var = tk.StringVar(value="Balanced (4M)")
         self.direct_stream_var = tk.BooleanVar(value=False)
         self.verbose_var = tk.BooleanVar(value=False)
 
@@ -224,6 +232,17 @@ class CastRemoteGUI:
             values=["file", "hls"],
             state="readonly",
             width=6,
+            style="Dark.TCombobox",
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 14))
+
+        ttk.Label(opts_row, text="Quality:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            opts_row,
+            textvariable=self.quality_var,
+            values=list(QUALITY_PRESETS.keys()),
+            state="readonly",
+            width=15,
             style="Dark.TCombobox",
             font=("Segoe UI", 9),
         ).pack(side="left", padx=(0, 14))
@@ -456,6 +475,14 @@ class CastRemoteGUI:
                 self.remux_progress["value"] = 0
                 self.remux_status_var.set("")
                 messagebox.showerror("Cast Failed", str(payload))
+            elif kind == "cast_dropped":
+                reason, last_pos = payload
+                self._cancel_seek_preview()
+                self.state_var.set("DROPPED")
+                self.state_badge.configure(bg="#5a2e0d", fg=WARN)
+                self.remux_progress["value"] = 0
+                self.remux_status_var.set(f"Dropped at {format_seconds(last_pos)} — press Cast to TV")
+                self._append_log(f"[WARN] {reason} Last position: {format_seconds(last_pos)}.")
             elif kind == "session_ended":
                 self._cancel_seek_preview()
                 self.state_var.set("IDLE")
@@ -501,6 +528,8 @@ class CastRemoteGUI:
             self.state_badge.configure(bg="#1f4e79", fg="#ffffff")
         elif state == "PLAYING":
             self.state_badge.configure(bg="#1f3b2c", fg="#7ee787")
+        elif state == "DROPPED":
+            self.state_badge.configure(bg="#5a2e0d", fg=WARN)
         else:
             self.state_badge.configure(bg="#252e42", fg=FG)
         self.time_var.set(f"{format_seconds(pos)} / {format_seconds(dur)}")
@@ -516,7 +545,8 @@ class CastRemoteGUI:
             return
         state, pos, dur = self.ctrl.poll_playback()
         if not self._user_dragging_slider and self._seek_preview_sec is None:
-            self._apply_playback_display(state, pos, dur)
+            if not (self.ctrl.session is None and self.state_var.get() in ("DROPPED", "ERROR")):
+                self._apply_playback_display(state, pos, dur)
         self.root.after(500, self._poll_playback_state)
 
     # ------------------------------------------------------------------
@@ -842,6 +872,7 @@ class CastRemoteGUI:
             burn_image_sub=burn_image_sub,
             transcode_initial_audio=transcode_initial_audio,
             video_transcode_mode=video_transcode_mode,
+            max_bitrate_mbps=QUALITY_PRESETS.get(self.quality_var.get(), DEFAULT_MAX_BITRATE_MBPS),
         )
 
     def start_cast(self) -> None:
@@ -865,6 +896,7 @@ class CastRemoteGUI:
             return
         self.remux_progress["value"] = 0
         self.remux_status_var.set("Starting...")
+        self.state_var.set("PREPARING")
         self.ctrl.start_cast(req)
 
     def stop_cast(self) -> None:

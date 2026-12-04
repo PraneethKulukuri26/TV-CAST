@@ -22,6 +22,12 @@ EXTERNAL_SUB_EXTS = {".srt", ".vtt", ".ass", ".ssa"}
 
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_HLS_SEGMENT_SEC = 2
+DEFAULT_MAX_BITRATE_MBPS = 4.0
+QUALITY_PRESETS: dict[str, float] = {
+    "Balanced (4M)": 4.0,
+    "Hotspot (2.5M)": 2.5,
+    "High (6M)": 6.0,
+}
 
 LANG_NAMES = {
     "en": "English",
