@@ -107,7 +107,8 @@ class CastTrackerAndSessionTests(unittest.TestCase):
                 stream_mode="hls", hls_manager=hls_mgr,
             )
             sess.current_hls_stream_id = "s1"
-            # Within 0..17s -> local seek without restarting HLS
+            # When Cast reports positive VOD duration and target is within 0..17s -> local seek without restarting HLS
+            mc.status.duration = 20.0
             sess.seek_to_position(12.0)
             self.assertIn(("seek", 12.0), mc.calls)
             hls_mgr.start_stream.assert_not_called()
@@ -432,7 +433,7 @@ class CastTrackerAndSessionTests(unittest.TestCase):
         reason_late, _ = tr.get_drop_reason(now=start_ts + 6.5, idle_grace_sec=6.0)
         self.assertIsNotNone(reason_late)
 
-    def test_in_progress_event_hls_seeks_via_jump_until_endlist(self) -> None:
+    def test_event_hls_with_negative_cast_duration_always_jumps_even_with_endlist(self) -> None:
         import tempfile
         from unittest.mock import MagicMock
         from tvcast.media.hls import HlsStreamManager
@@ -452,14 +453,15 @@ class CastTrackerAndSessionTests(unittest.TestCase):
             s1_dir = hls_mgr.hls_root / "s1"
             s1_dir.mkdir(parents=True)
             pl = s1_dir / "index.m3u8"
-            pl.write_text("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:20.0,\na.ts\n", encoding="utf-8")
+            # Even with #EXT-X-ENDLIST on disk, Chromecast EVENT session keeps status.duration == -1
+            pl.write_text("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:20.0,\na.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
             s2_pl = hls_mgr.hls_root / "s2" / "index.m3u8"
             s2_pl.parent.mkdir(parents=True)
-            s2_pl.write_text("#EXTM3U\n#EXTINF:2.0,\na.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            s2_pl.write_text("#EXTM3U\n#EXTINF:20.0,\na.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
             hls_mgr.start_stream = MagicMock(return_value=("s2", s2_pl))
 
             mc = FakeMediaController(CastEventTracker(log))
-            mc.status.duration = -1  # Chromecast reports -1 on in-progress EVENT playlist
+            mc.status.duration = -1  # Chromecast reports -1 on EVENT playlist
             sess = PlaybackSession(
                 mc=mc, media_server=None, tracker=mc.tracker, info=info,
                 sub_manager=SubtitleManager(vid, [], root, None, log),
@@ -470,16 +472,16 @@ class CastTrackerAndSessionTests(unittest.TestCase):
             )
             sess.current_hls_stream_id = "s1"
 
-            # Even though 10s < 20s encoded_dur, unfinished EVENT (dur=-1) must jump reliably via start_stream
+            # Must restart HLS cleanly instead of calling mc.seek while Cast duration <= 0
             sess.seek_to_position(10.0)
             hls_mgr.start_stream.assert_called_once()
             self.assertEqual(sess.current_hls_stream_id, "s2")
 
-            # Once playlist has #EXT-X-ENDLIST, within-window seek can use mc.seek locally
+            # Only when Chromecast itself reports duration > 0 does buffered local mc.seek run
             sess.hls_base_offset_sec = 10.0
             hls_mgr.start_stream.reset_mock()
             mc.calls.clear()
-            s2_pl.write_text("#EXTM3U\n#EXTINF:20.0,\na.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            mc.status.duration = 20.0
             sess.seek_to_position(15.0)
             hls_mgr.start_stream.assert_not_called()
             self.assertIn(("seek", 5.0), mc.calls)
