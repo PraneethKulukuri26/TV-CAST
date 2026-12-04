@@ -279,6 +279,8 @@ class CastController:
                 self.log.debug("INSPECT", "Cancelled superseded inspection.")
             except Exception as err:
                 if not token.is_cancelled and not self._closing:
+                    self.log.info(f"[Inspect Error] {err}")
+                    self.log.debug("INSPECT-ERR", repr(err))
                     self.state = SessionState.ERROR
                     self.ui_queue.put(("inspect_err", str(err)))
 
@@ -732,8 +734,7 @@ class CastController:
                         )
                     else:
                         msg = f"Playback failed on TV ({tracker.last_error or 'unsupported format/codec'})."
-                    self.stop_cast(disconnect_tv=True, blocking=False)
-                    self.ui_queue.put(("cast_failed", msg))
+                    self._emit_cast_failure(msg)
                     return
 
                 self.state = SessionState.PLAYING
@@ -746,9 +747,9 @@ class CastController:
             except Exception as err:
                 if not is_stale():
                     self.state = SessionState.ERROR
-                    self.stop_cast(disconnect_tv=True, blocking=False)
-                    self.ui_queue.put(("cast_failed", str(err)))
+                    self._emit_cast_failure(str(err), err=err)
                 elif created_new_cast and cast_obj is not None:
+                    self.log.debug("CAST-ERR", f"Ignored stale cast failure: {err!r}")
                     try:
                         cast_obj.disconnect(timeout=2)
                     except Exception:
@@ -942,7 +943,9 @@ class CastController:
                 return
             try:
                 sess.seek_to_position(target_now)
-            except Exception:
+            except Exception as err:
+                self.log.info(f"[Seek Error] {err}")
+                self.log.debug("SEEK-ERR", repr(err))
                 with self._seek_lock:
                     if seq == self._seek_seq:
                         self._pending_seek_target = None
@@ -984,6 +987,15 @@ class CastController:
             cast_obj.set_volume_muted(bool(muted))
 
         self._submit_cast_action("mute", task)
+
+    def _emit_cast_failure(self, msg: str, err: BaseException | None = None) -> None:
+        """Log a cast failure, tear down the broken session, and notify the UI."""
+        summary = " | ".join(part.strip() for part in str(msg).splitlines() if part.strip())
+        self.log.info(f"[Cast Failed] {summary}")
+        if err is not None:
+            self.log.debug("CAST-ERR", repr(err))
+        self.stop_cast(disconnect_tv=True, blocking=False)
+        self.ui_queue.put(("cast_failed", msg))
 
     def poll_playback(self) -> tuple[str, float, float | None]:
         """Called periodically on Tkinter main thread to poll audio queue, Cast status, and end/error events."""
@@ -1030,8 +1042,7 @@ class CastController:
                 hls_err = self.hls_manager.last_error if self.hls_manager is not None else None
                 if hls_err:
                     err_msg = f"{err_msg}\nFFmpeg: {hls_err}"
-                self.stop_cast(disconnect_tv=True, blocking=False)
-                self.ui_queue.put(("cast_failed", err_msg))
+                self._emit_cast_failure(err_msg)
                 return "ERROR", 0.0, None
             if tracker.ended_event.is_set() and self.state in (SessionState.PLAYING, SessionState.PAUSED, SessionState.BUFFERING):
                 self.stop_cast(disconnect_tv=True, blocking=False)

@@ -404,6 +404,45 @@ class GuiControllerTests(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    def test_start_cast_handshake_error_logs_to_file_and_notifies_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "movie.mp4"
+            vid.write_bytes(b"000011112222")
+            ctrl = CastController(temp_dir=root / "t", state_file=root / "s.json", log_dir=root)
+            try:
+                a1 = AudioTrack(1, 1, 0, "aac", "eng", None, 2, True, False)
+                ctrl.media_info = MediaInfo(
+                    path=vid, container_ext="mp4", format_name="mov,mp4", duration=60.0,
+                    start_time=0.0, video_codec="h264", video_profile="High", pix_fmt="yuv420p",
+                    width=1280, height=720, audio_codec="aac", audio_channels=2, audio_tracks=[a1],
+                )
+                dev = CastDeviceInfo("TV", "Google TV", "10.55.243.40", 8009)
+                req = CastStartRequest(device=dev, port=18765, audio=a1, subtitle=None)
+
+                with patch("tvcast.gui.controller.probe_tv_port", return_value=True), patch(
+                    "tvcast.gui.controller.create_chromecast",
+                    side_effect=TimeoutError("Cast handshake timed out"),
+                ):
+                    ctrl.start_cast(req)
+                    deadline = time.monotonic() + 5.0
+                    failed_msg = None
+                    while time.monotonic() < deadline:
+                        try:
+                            kind, payload = ctrl.ui_queue.get(timeout=0.05)
+                            if kind == "cast_failed":
+                                failed_msg = str(payload)
+                                break
+                        except Exception:
+                            pass
+                    self.assertIn("Cast handshake timed out", failed_msg or "")
+
+                log_text = ctrl.log_file_path.read_text(encoding="utf-8")
+                self.assertIn("[Cast Failed] Cast handshake timed out", log_text)
+                self.assertIn("[DEBUG:CAST-ERR]", log_text)
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()
