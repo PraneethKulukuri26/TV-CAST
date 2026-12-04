@@ -22,11 +22,13 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from flask import Flask, Response, request
 import pychromecast
-from werkzeug.serving import make_server
+from werkzeug.serving import ThreadedWSGIServer
 
 if sys.platform == "win32":
     import msvcrt
@@ -49,6 +51,7 @@ IMAGE_SUB_CODECS = {
     "xsub",
 }
 EXTERNAL_SUB_EXTS = {".srt", ".vtt", ".ass", ".ssa"}
+DEFAULT_HTTP_PORT = 8765
 
 LANG_NAMES = {
     "en": "English",
@@ -263,20 +266,26 @@ class CompatibilityReport:
 class VerboseLogger:
     """Thread-safe printer for normal status and --verbose diagnostic logs."""
 
-    def __init__(self, verbose: bool) -> None:
+    def __init__(self, verbose: bool, sink: Callable[[str], None] | None = None) -> None:
         self.verbose = verbose
+        self.sink = sink
         self._lock = threading.Lock()
 
     def info(self, msg: str) -> None:
         with self._lock:
             print(msg, flush=True)
+            if self.sink is not None:
+                self.sink(msg)
 
     def debug(self, category: str, msg: str) -> None:
         if not self.verbose:
             return
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        line = f"[{ts}] [VERBOSE:{category}] {msg}"
         with self._lock:
-            print(f"[{ts}] [VERBOSE:{category}] {msg}", flush=True)
+            print(line, flush=True)
+            if self.sink is not None:
+                self.sink(line)
 
 
 def format_seconds(seconds: float | None) -> str:
@@ -725,8 +734,17 @@ def discover_external_subtitles(
     return results
 
 
-def inspect_media(video_path: Path, ffprobe_bin: str, log: VerboseLogger) -> MediaInfo:
-    """Run ffprobe to inspect container, video stream, and all audio & subtitle tracks."""
+def inspect_media(video_path: Path | str, ffprobe_bin: str, log: VerboseLogger) -> MediaInfo:
+    """Run ffprobe to inspect container, video stream, and all audio & subtitle tracks (local file or URL)."""
+    is_remote_url = isinstance(video_path, str) and urlparse(video_path).scheme.lower() in ("http", "https", "rtsp", "rtmp")
+    target_str = str(video_path)
+    if not is_remote_url:
+        local_path = Path(target_str)
+        ext = local_path.suffix.lower().lstrip(".")
+    else:
+        local_path = Path(urlparse(target_str).path or "video.mp4")
+        ext = local_path.suffix.lower().lstrip(".")
+
     cmd = [
         ffprobe_bin,
         "-v",
@@ -735,9 +753,9 @@ def inspect_media(video_path: Path, ffprobe_bin: str, log: VerboseLogger) -> Med
         "json",
         "-show_format",
         "-show_streams",
-        str(video_path),
+        target_str,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if res.returncode != 0 or not res.stdout.strip():
         raise RuntimeError(f"ffprobe failed to inspect {video_path}: {res.stderr.strip()}")
 
@@ -817,14 +835,15 @@ def inspect_media(video_path: Path, ffprobe_bin: str, log: VerboseLogger) -> Med
         )
         sub_ord += 1
 
-    ext_subs = discover_external_subtitles(video_path, len(subtitle_tracks) + 1)
-    subtitle_tracks.extend(ext_subs)
+    if not is_remote_url:
+        ext_subs = discover_external_subtitles(local_path, len(subtitle_tracks) + 1)
+        subtitle_tracks.extend(ext_subs)
 
     primary_audio = next((a for a in audio_tracks if a.is_default), audio_tracks[0] if audio_tracks else None)
 
     info = MediaInfo(
-        path=video_path,
-        container_ext=video_path.suffix.lower().lstrip("."),
+        path=local_path,
+        container_ext=ext,
         format_name=str(fmt.get("format_name", "")),
         duration=duration,
         start_time=start_time,
@@ -1086,6 +1105,95 @@ def shift_webvtt_text(vtt_text: str, delay_sec: float) -> str:
     return "".join(out_lines)
 
 
+_ASS_OVERRIDE_RE = re.compile(r"\{[^}]*\}")
+_HW_ENCODER_CACHE: str | None = None
+
+
+def detect_best_h264_encoder(ffmpeg_bin: str | None, log: VerboseLogger | None = None) -> str:
+    """Detect fastest usable H.264 encoder (NVENC/QSV/AMF), falling back to libx264."""
+    global _HW_ENCODER_CACHE
+    if _HW_ENCODER_CACHE is not None:
+        return _HW_ENCODER_CACHE
+    if not ffmpeg_bin:
+        _HW_ENCODER_CACHE = "libx264"
+        return _HW_ENCODER_CACHE
+
+    for enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1",
+                    "-frames:v", "1", "-c:v", enc, "-f", "null", "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                _HW_ENCODER_CACHE = enc
+                if log:
+                    log.debug("ENCODER", f"Detected hardware H.264 encoder: {enc}")
+                return enc
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    _HW_ENCODER_CACHE = "libx264"
+    if log:
+        log.debug("ENCODER", "No hardware H.264 encoder usable; falling back to libx264.")
+    return "libx264"
+
+
+def _encoder_args(encoder: str) -> list[str]:
+    if encoder == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-pix_fmt", "yuv420p"]
+    if encoder == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-global_quality", "23", "-pix_fmt", "yuv420p"]
+    if encoder == "h264_amf":
+        return ["-c:v", "h264_amf", "-quality", "balanced", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+
+
+def clean_webvtt_text(raw_text: str) -> str:
+    """Ensure WEBVTT header, strip ASS override/drawing tags, and drop blank cues."""
+    text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.lstrip().startswith("WEBVTT"):
+        text = "WEBVTT\n\n" + text.lstrip()
+
+    blocks = re.split(r"\n{2,}", text.strip())
+    cleaned_blocks: list[str] = []
+    for idx, blk in enumerate(blocks):
+        if idx == 0 and blk.startswith("WEBVTT"):
+            cleaned_blocks.append(blk)
+            continue
+        lines = blk.split("\n")
+        ts_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if ts_idx is None:
+            cleaned_blocks.append(blk)
+            continue
+        header_lines = lines[: ts_idx + 1]
+        payload_lines = []
+        for pl in lines[ts_idx + 1 :]:
+            stripped = _ASS_OVERRIDE_RE.sub("", pl).strip()
+            # Drop pure ASS vector drawing commands like "m 0 0 l 100 0 ..."
+            if re.match(r"^[mlbs]\s+-?\d+(\s+[mlbs]?\s*-?\d+)+\s*$", stripped):
+                continue
+            if stripped:
+                payload_lines.append(stripped)
+        if payload_lines:
+            cleaned_blocks.append("\n".join(header_lines + payload_lines))
+
+    return "\n\n".join(cleaned_blocks) + "\n"
+
+
+def _first_vtt_cue_summary(vtt_text: str) -> str:
+    blocks = re.split(r"\n{2,}", vtt_text.strip())
+    for blk in blocks[1:]:
+        if "-->" in blk:
+            return " | ".join(ln.strip() for ln in blk.splitlines()[:3])
+    return "<no cues>"
+
+
 def _run_ffmpeg_conversion(
     ffmpeg_bin: str,
     src_path: Path,
@@ -1093,62 +1201,77 @@ def _run_ffmpeg_conversion(
     copy_video_transcode_audio: bool,
     audio_ordinal: int = 0,
     burn_sub_ordinal: int | None = None,
+    burn_text_sub_path: Path | None = None,
+    temp_dir: Path | None = None,
+    log: VerboseLogger | None = None,
 ) -> Path:
-    """Remux, transcode, or burn-in an image subtitle to a temporary MP4 file."""
+    """Remux, transcode, or burn-in a subtitle (image or text) to a temporary MP4 file."""
     fd, tmp_name = tempfile.mkstemp(prefix="cast_tmp_", suffix=".mp4")
     os.close(fd)
     out_path = Path(tmp_name)
+
+    work_dir: Path | None = None
+    burn_copy: Path | None = None
+    enc = detect_best_h264_encoder(ffmpeg_bin, log)
 
     cmd = [ffmpeg_bin, "-y", "-i", str(src_path)]
     if burn_sub_ordinal is not None:
         cmd.extend([
             "-filter_complex",
             f"[0:v:0][0:s:{burn_sub_ordinal}]overlay[v]",
-            "-map",
-            "[v]",
-            "-map",
-            f"0:a:{audio_ordinal}?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "21",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-ac", "2",
-            "-b:a", "192k",
+            "-map", "[v]",
+            "-map", f"0:a:{audio_ordinal}?",
+            *_encoder_args(enc),
+            "-c:a", "aac", "-ac", "2", "-b:a", "192k",
+        ])
+    elif burn_text_sub_path is not None:
+        work_dir = temp_dir or Path(tempfile.gettempdir())
+        ext = burn_text_sub_path.suffix.lower() or ".vtt"
+        burn_copy = work_dir / f"burn_sub{ext}"
+        shutil.copyfile(burn_text_sub_path, burn_copy)
+        vf = (
+            f"subtitles={burn_copy.name}:force_style="
+            "'FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1'"
+        )
+        cmd.extend([
+            "-vf", vf,
+            "-map", "0:v:0",
+            "-map", f"0:a:{audio_ordinal}?",
+            *_encoder_args(enc),
+            "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
     elif remux_only:
-        cmd.extend(["-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?", "-c", "copy"])
+        cmd.extend(["-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?", "-sn", "-c", "copy"])
     elif copy_video_transcode_audio:
         cmd.extend([
-            "-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?",
+            "-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?", "-sn",
             "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
     else:
         cmd.extend([
-            "-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "21",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-ac", "2",
-            "-b:a", "192k",
+            "-map", "0:v:0", "-map", f"0:a:{audio_ordinal}?", "-sn",
+            *_encoder_args(enc),
+            "-c:a", "aac", "-ac", "2", "-b:a", "192k",
         ])
     cmd.extend(["-movflags", "+faststart", str(out_path)])
 
     mode_label = (
-        "Burning in image subtitle & transcoding to MP4"
-        if burn_sub_ordinal is not None
+        f"Burning in subtitle ({enc}) & encoding MP4"
+        if (burn_sub_ordinal is not None or burn_text_sub_path is not None)
         else (
             "Remuxing to MP4"
             if remux_only
-            else ("Copying video + transcoding audio to AAC" if copy_video_transcode_audio else "Transcoding to H.264 + AAC MP4")
+            else ("Copying video + transcoding audio to AAC" if copy_video_transcode_audio else f"Transcoding ({enc} + AAC) MP4")
         )
     )
+    if log:
+        log.debug("FFMPEG", f"cmd={' '.join(cmd)} cwd={work_dir}")
     print(f"\n{mode_label} -> {out_path}")
     print("This may take a moment depending on file length...")
 
-    res = subprocess.run(cmd)
+    res = subprocess.run(cmd, cwd=(str(work_dir) if work_dir else None))
+    if burn_copy is not None and burn_copy.exists():
+        burn_copy.unlink(missing_ok=True)
     if res.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
         if out_path.exists():
             out_path.unlink(missing_ok=True)
@@ -1159,7 +1282,7 @@ def _run_ffmpeg_conversion(
 
 
 class SubtitleManager:
-    """Converts text subtitles to WebVTT in background and handles delay shifting."""
+    """Converts text subtitles to clean WebVTT before LOAD and handles delay shifting."""
 
     def __init__(
         self,
@@ -1175,6 +1298,7 @@ class SubtitleManager:
         self.ffmpeg_bin = ffmpeg_bin
         self.log = log
         self.delay_sec = 0.0
+        self.timestamp_compensation_sec = 0.0
         self._lock = threading.Lock()
         self._bg_thread: threading.Thread | None = None
 
@@ -1186,7 +1310,19 @@ class SubtitleManager:
         return next((t for t in self.tracks if t.track_id == track_id), None)
 
     def convertible_tracks(self) -> list[SubtitleTrack]:
-        return [t for t in self.tracks if t.is_convertible and not t.failed]
+        return [t for t in self.tracks if t.is_convertible and not t.failed and t.vtt_path and t.vtt_path.exists()]
+
+    def _finalize_vtt_file(self, track: SubtitleTrack, out_path: Path) -> None:
+        raw = out_path.read_text(encoding="utf-8", errors="replace")
+        cleaned = clean_webvtt_text(raw)
+        out_path.write_text(cleaned, encoding="utf-8")
+        track.vtt_path = out_path
+        size_b = out_path.stat().st_size
+        first_cue = _first_vtt_cue_summary(cleaned)
+        self.log.debug(
+            "SUB",
+            f"Track #{track.track_id} ({track.label}) ready: {size_b} bytes | first cue: {first_cue}",
+        )
 
     def _convert_external_track(self, track: SubtitleTrack) -> None:
         assert track.external_path is not None
@@ -1199,8 +1335,7 @@ class SubtitleManager:
                 except UnicodeDecodeError:
                     text = raw.decode("cp1252", errors="replace")
                 out_path.write_text(text, encoding="utf-8")
-                track.vtt_path = out_path
-                self.log.debug("SUB", f"Copied external WebVTT #{track.track_id} -> {out_path}")
+                self._finalize_vtt_file(track, out_path)
                 return
 
             if not self.ffmpeg_bin:
@@ -1208,21 +1343,14 @@ class SubtitleManager:
 
             for enc in ("UTF-8", "cp1252"):
                 cmd = [
-                    self.ffmpeg_bin,
-                    "-y",
-                    "-sub_charenc",
-                    enc,
-                    "-i",
-                    str(track.external_path),
-                    "-c:s",
-                    "webvtt",
-                    str(out_path),
+                    self.ffmpeg_bin, "-y", "-loglevel", "error",
+                    "-sub_charenc", enc, "-i", str(track.external_path),
+                    "-c:s", "webvtt", str(out_path),
                 ]
                 self.log.debug("SUB", f"Running: {' '.join(cmd)}")
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-                    track.vtt_path = out_path
-                    self.log.debug("SUB", f"Converted external sub #{track.track_id} ({enc}) -> {out_path}")
+                    self._finalize_vtt_file(track, out_path)
                     return
 
             raise RuntimeError("ffmpeg failed to convert external subtitle (encoding or format error)")
@@ -1243,8 +1371,7 @@ class SubtitleManager:
                 t.ready_event.set()
             return
 
-        # Try fast single-pass extraction for all embedded text subtitle tracks at once
-        cmd = [self.ffmpeg_bin, "-y", "-i", str(self.src_path)]
+        cmd = [self.ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(self.src_path)]
         outputs: list[tuple[SubtitleTrack, Path]] = []
         for t in embedded:
             out_path = self.temp_dir / f"sub_{t.track_id}.vtt"
@@ -1258,56 +1385,72 @@ class SubtitleManager:
 
         if res.returncode == 0 and all(p.exists() and p.stat().st_size > 0 for _, p in outputs):
             for t, p in outputs:
-                t.vtt_path = p
+                self._finalize_vtt_file(t, p)
                 t.ready_event.set()
-            self.log.debug(
-                "SUB",
-                f"Converted {len(outputs)} embedded subtitle track(s) in {elapsed:.2f}s.",
-            )
+            self.log.debug("SUB", f"Converted {len(outputs)} embedded subtitle track(s) in {elapsed:.2f}s.")
             return
 
-        # Fallback: convert individually so one corrupt stream doesn't break the rest
         self.log.debug("SUB", "Batch subtitle extraction failed; falling back to per-track extraction.")
         for t, out_path in outputs:
             single_cmd = [
-                self.ffmpeg_bin,
-                "-y",
-                "-i",
-                str(self.src_path),
-                "-map",
-                f"0:{t.stream_index}",
-                "-c:s",
-                "webvtt",
-                str(out_path),
+                self.ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(self.src_path),
+                "-map", f"0:{t.stream_index}", "-c:s", "webvtt", str(out_path),
             ]
             self.log.debug("SUB", f"Single subtitle extraction: {' '.join(single_cmd)}")
             r = subprocess.run(single_cmd, capture_output=True, text=True)
             if r.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-                t.vtt_path = out_path
-                self.log.debug("SUB", f"Converted subtitle #{t.track_id} -> {out_path}")
+                self._finalize_vtt_file(t, out_path)
             else:
                 t.failed = True
                 t.error_msg = (r.stderr or "conversion failed").strip().splitlines()[-1] if r.stderr else "conversion failed"
                 print(f"[WARN] Skipping subtitle #{t.track_id} ({t.label}): {t.error_msg}")
             t.ready_event.set()
 
-    def start_conversion(self) -> None:
-        """Convert external subtitles immediately and embedded text subtitles in background."""
+    def convert_all_sync(self, max_wait: float = 15.0) -> None:
+        """Convert all external & embedded text subtitles synchronously before LOAD."""
         ext_tracks = [t for t in self.tracks if t.source == "external" and t.is_convertible]
         for t in ext_tracks:
             self._convert_external_track(t)
 
         emb_tracks = [t for t in self.tracks if t.source == "embedded" and t.is_convertible]
-        if emb_tracks:
-            self._bg_thread = threading.Thread(
-                target=self._convert_embedded_batch,
-                args=(emb_tracks,),
-                name="subtitle-converter",
-                daemon=True,
-            )
-            self._bg_thread.start()
+        if not emb_tracks:
+            return
 
-    def wait_for_track(self, track_id: int, timeout: float = 20.0) -> SubtitleTrack | None:
+        print(f"Preparing {len(emb_tracks)} subtitle track(s)...", flush=True)
+        t_start = time.monotonic()
+        bg = threading.Thread(
+            target=self._convert_embedded_batch,
+            args=(emb_tracks,),
+            name="subtitle-converter",
+            daemon=True,
+        )
+        self._bg_thread = bg
+        bg.start()
+
+        deadline = t_start + max_wait
+        last_dot = t_start
+        while bg.is_alive() and time.monotonic() < deadline:
+            bg.join(timeout=0.3)
+            if bg.is_alive() and time.monotonic() - last_dot >= 2.0:
+                elapsed = int(time.monotonic() - t_start)
+                print(f"  still extracting subtitles ({elapsed}s)...", flush=True)
+                last_dot = time.monotonic()
+
+        if bg.is_alive():
+            print(f"[WARN] Subtitle extraction exceeded {max_wait:.0f}s; continuing with ready tracks.")
+        else:
+            ready_cnt = len(self.convertible_tracks())
+            print(f"Subtitles ready ({ready_cnt}/{len(emb_tracks) + len(ext_tracks)} tracks in {time.monotonic() - t_start:.1f}s).")
+
+    def start_conversion(self) -> None:
+        """Convert all subtitles synchronously before LOAD (compatibility alias)."""
+        self.convert_all_sync(max_wait=15.0)
+
+    def set_timestamp_compensation(self, offset_sec: float) -> None:
+        with self._lock:
+            self.timestamp_compensation_sec = offset_sec
+
+    def wait_for_track(self, track_id: int, timeout: float = 2.0) -> SubtitleTrack | None:
         t = self.get_track(track_id)
         if not t:
             return None
@@ -1317,14 +1460,14 @@ class SubtitleManager:
         return t
 
     def get_vtt_bytes(self, track_id: int) -> bytes | None:
-        t = self.wait_for_track(track_id, timeout=20.0)
+        t = self.wait_for_track(track_id, timeout=1.0)
         if not t or not t.vtt_path:
             return None
         text = t.vtt_path.read_text(encoding="utf-8", errors="replace")
         with self._lock:
-            delay = self.delay_sec
-        if abs(delay) >= 1e-6:
-            text = shift_webvtt_text(text, delay)
+            total_shift = self.delay_sec + self.timestamp_compensation_sec
+        if abs(total_shift) >= 1e-6:
+            text = shift_webvtt_text(text, total_shift)
         return text.encode("utf-8")
 
     def shift_delay(self, delta_sec: float) -> float:
@@ -1338,32 +1481,47 @@ class SubtitleManager:
 
 
 class AudioManager:
-    """Remuxes/caches single-audio-track variants in the background for fast switching."""
+    """Remuxes/caches normalized single-audio variants keyed by (ordinal, mode, container)."""
 
     def __init__(
         self,
         src_path: Path,
         info: MediaInfo,
-        initial_audio: AudioTrack | None,
-        initial_served_path: Path,
         temp_dir: Path,
         ffmpeg_bin: str | None,
         log: VerboseLogger,
+        container_pref: str = "auto",
     ) -> None:
         self.src_path = src_path
         self.info = info
         self.temp_dir = temp_dir
         self.ffmpeg_bin = ffmpeg_bin
         self.log = log
+        self.container_pref = container_pref
 
-        self.cache: dict[int, Path] = {}
-        if initial_audio is not None:
-            self.cache[initial_audio.audio_ordinal] = initial_served_path
-
+        self.cache: dict[tuple[int, str, str], Path] = {}
         self._lock = threading.Lock()
         self.busy = False
-        self._active_proc: subprocess.Popen[str] | None = None
-        self.ready_queue: queue.Queue[tuple[AudioTrack, Path] | tuple[None, str]] = queue.Queue()
+        self.progress_pct: int = 0
+        self.progress_label: str = ""
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self.ready_queue: queue.Queue[tuple[AudioTrack, Path, str, str] | tuple[None, str, str, str]] = queue.Queue()
+
+    def resolve_container(self, target: AudioTrack, transcode_to_aac: bool) -> str:
+        if self.container_pref in ("mp4", "mkv"):
+            return self.container_pref
+        vcodec = (self.info.video_codec or "").lower()
+        acodec = target.codec.lower()
+        video_mp4_ok = vcodec in SAFE_VIDEO_CODECS or vcodec in {"hevc", "h265"}
+        audio_mp4_ok = transcode_to_aac or acodec in SAFE_AUDIO_CODECS
+        if video_mp4_ok and audio_mp4_ok:
+            return "mp4"
+        return "mkv"
+
+    def cache_key(self, target: AudioTrack, transcode_to_aac: bool) -> tuple[int, str, str]:
+        mode = "aac" if transcode_to_aac else "copy"
+        container = self.resolve_container(target, transcode_to_aac)
+        return (target.audio_ordinal, mode, container)
 
     def cancel(self) -> None:
         proc = self._active_proc
@@ -1377,122 +1535,186 @@ class AudioManager:
                 except Exception:
                     pass
 
-    def build_variant_sync(
-        self, target: AudioTrack, transcode_to_aac: bool
-    ) -> Path:
-        """Synchronously build a single-audio variant (used for initial --audio non-default)."""
-        if target.audio_ordinal in self.cache:
-            return self.cache[target.audio_ordinal]
-        if not self.ffmpeg_bin:
-            raise RuntimeError("ffmpeg is required to select a non-default audio track.")
-
-        use_mp4 = self.info.container_ext in STRICT_MP4_CONTAINERS or (
-            self.info.video_codec in SAFE_VIDEO_CODECS
-            and (transcode_to_aac or target.codec.lower() in SAFE_AUDIO_CODECS)
+    def _verify_variant_with_ffprobe(
+        self, out_path: Path, target: AudioTrack, transcode_to_aac: bool
+    ) -> float:
+        """Run ffprobe on variant, assert exactly 1 audio stream with expected codec/lang."""
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffprobe_bin:
+            return self.info.start_time
+        res = subprocess.run(
+            [
+                ffprobe_bin, "-v", "quiet", "-print_format", "json",
+                "-show_format", "-show_streams", str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
-        ext = ".mp4" if use_mp4 else ".mkv"
-        out_path = self.temp_dir / f"audio_{target.audio_ordinal}{ext}"
+        if res.returncode != 0 or not res.stdout.strip():
+            raise RuntimeError(f"ffprobe failed verifying variant {out_path}")
+        data = json.loads(res.stdout)
+        streams = data.get("streams", [])
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        fmt_start = float(data.get("format", {}).get("start_time") or 0.0)
+        self.log.debug(
+            "VARIANT-PROBE",
+            f"file={out_path.name} fmt={data.get('format', {}).get('format_name')} "
+            f"start_time={fmt_start} audio_streams={[(s.get('index'), s.get('codec_name'), (s.get('tags') or {}).get('language')) for s in audio_streams]}",
+        )
+        if len(audio_streams) != 1:
+            raise RuntimeError(
+                f"Variant verification failed for {out_path.name}: expected 1 audio stream, found {len(audio_streams)}."
+            )
+        actual_codec = str(audio_streams[0].get("codec_name") or "").lower()
+        expected_codec = "aac" if transcode_to_aac else target.codec.lower()
+        if actual_codec != expected_codec:
+            raise RuntimeError(
+                f"Variant verification failed for {out_path.name}: expected audio codec '{expected_codec}', got '{actual_codec}'."
+            )
+        actual_lang = ((audio_streams[0].get("tags") or {}).get("language") or "").lower()
+        expected_lang = (target.language or "").lower()
+        if expected_lang and expected_lang != "und" and actual_lang and actual_lang != expected_lang:
+            raise RuntimeError(
+                f"Variant verification failed for {out_path.name}: expected language '{expected_lang}', got '{actual_lang}'."
+            )
+        return fmt_start
+
+    def _remux_audio_variant(
+        self,
+        target: AudioTrack,
+        transcode_to_aac: bool,
+        progress_callback: Callable[[int, str], None] | None = None,
+    ) -> Path:
+        """Build a normalized single-audio variant with real-time unbuffered progress."""
+        if not self.ffmpeg_bin:
+            raise RuntimeError("ffmpeg not found on PATH")
+        mode = "aac" if transcode_to_aac else "copy"
+        container = self.resolve_container(target, transcode_to_aac)
+        key = (target.audio_ordinal, mode, container)
+        if key in self.cache and self.cache[key].exists():
+            return self.cache[key]
+
+        out_path = self.temp_dir / f"variant_a{target.audio_ordinal}_{mode}.{container}"
+        vcodec = (self.info.video_codec or "").lower()
 
         cmd = [
-            self.ffmpeg_bin, "-y", "-i", str(self.src_path),
+            self.ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(self.src_path),
             "-map", "0:v:0", "-map", f"0:a:{target.audio_ordinal}",
+            "-sn",
             "-c:v", "copy",
         ]
+        if container == "mp4" and vcodec in {"hevc", "h265"}:
+            cmd.extend(["-tag:v", "hvc1"])
         if transcode_to_aac:
             cmd.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
         else:
             cmd.extend(["-c:a", "copy"])
-        if use_mp4:
+        if target.language and target.language.lower() != "und":
+            cmd.extend(["-metadata:s:a:0", f"language={target.language}"])
+        if container == "mp4":
             cmd.extend(["-movflags", "+faststart"])
-        cmd.append(str(out_path))
+        cmd.extend(["-progress", "pipe:1", "-nostats", str(out_path)])
 
-        self.log.debug("AUDIO", f"Initial audio remux: {' '.join(cmd)}")
-        print(f"\nPreparing {target.label} audio track ({'AAC transcode' if transcode_to_aac else 'stream copy'})...")
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-            raise RuntimeError(f"ffmpeg failed preparing audio track: {res.stderr[-300:]}")
-        self.cache[target.audio_ordinal] = out_path
+        self.log.debug("AUDIO", f"Audio remux: {' '.join(cmd)}")
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+        )
+        self._active_proc = proc
+        stderr_chunks: list[bytes] = []
+
+        def drain_stderr() -> None:
+            assert proc.stderr is not None
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+
+        err_thread = threading.Thread(target=drain_stderr, daemon=True)
+        err_thread.start()
+
+        total_us = int((self.info.duration or 0) * 1_000_000)
+        last_pct = -10
+        last_print = time.monotonic()
+        self.progress_pct = 0
+        self.progress_label = target.label
+
+        assert proc.stdout is not None
+        while True:
+            raw_line = proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if line.startswith("out_time_us=") and total_us > 0:
+                try:
+                    cur_us = int(line.split("=", 1)[1])
+                    pct = min(99, max(0, int((cur_us * 100) / total_us)))
+                    self.progress_pct = pct
+                    now = time.monotonic()
+                    if pct >= last_pct + 10 or (now - last_print >= 1.5 and pct != last_pct):
+                        if progress_callback is not None:
+                            progress_callback(pct, target.label)
+                        elif not (sys.platform == "win32" and sys.stdin.isatty()):
+                            self.log.info(f"Preparing {target.label} audio... {pct}%")
+                        last_pct = pct
+                        last_print = now
+                except ValueError:
+                    pass
+
+        proc.wait()
+        err_thread.join(timeout=2)
+        self._active_proc = None
+        stderr_data = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            raise RuntimeError((stderr_data or "ffmpeg audio remux failed").strip()[-300:])
+
+        self._verify_variant_with_ffprobe(out_path, target, transcode_to_aac)
+        self.cache[key] = out_path
+        self.progress_pct = 100
+        if progress_callback is not None:
+            progress_callback(100, target.label)
         return out_path
 
+    def build_variant_sync(
+        self,
+        target: AudioTrack,
+        transcode_to_aac: bool,
+        progress_callback: Callable[[int, str], None] | None = None,
+    ) -> Path:
+        """Synchronously build and verify a normalized single-audio variant."""
+        key = self.cache_key(target, transcode_to_aac)
+        if key in self.cache and self.cache[key].exists():
+            return self.cache[key]
+        self.log.info(
+            f"\nPreparing normalized {key[2].upper()} variant for {target.label} "
+            f"({'AAC transcode' if transcode_to_aac else 'stream copy'})..."
+        )
+        return self._remux_audio_variant(target, transcode_to_aac, progress_callback=progress_callback)
+
     def start_prepare_async(
-        self, target: AudioTrack, transcode_to_aac: bool
+        self,
+        target: AudioTrack,
+        transcode_to_aac: bool,
+        progress_callback: Callable[[int, str], None] | None = None,
     ) -> bool:
-        """Start background remux/transcode for target audio track with progress printing."""
+        """Start background remux/transcode for target audio track."""
         with self._lock:
             if self.busy:
                 return False
             self.busy = True
 
+        mode = "aac" if transcode_to_aac else "copy"
+        container = self.resolve_container(target, transcode_to_aac)
+
         def worker() -> None:
             try:
-                if not self.ffmpeg_bin:
-                    raise RuntimeError("ffmpeg not found on PATH")
-                use_mp4 = self.info.container_ext in STRICT_MP4_CONTAINERS or (
-                    self.info.video_codec in SAFE_VIDEO_CODECS
-                    and (transcode_to_aac or target.codec.lower() in SAFE_AUDIO_CODECS)
+                out_path = self._remux_audio_variant(
+                    target, transcode_to_aac, progress_callback=progress_callback
                 )
-                ext = ".mp4" if use_mp4 else ".mkv"
-                out_path = self.temp_dir / f"audio_{target.audio_ordinal}{ext}"
-
-                cmd = [
-                    self.ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(self.src_path),
-                    "-map", "0:v:0", "-map", f"0:a:{target.audio_ordinal}",
-                    "-c:v", "copy",
-                ]
-                if transcode_to_aac:
-                    cmd.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
-                else:
-                    cmd.extend(["-c:a", "copy"])
-                if use_mp4:
-                    cmd.extend(["-movflags", "+faststart"])
-                cmd.extend(["-progress", "pipe:1", "-nostats", str(out_path)])
-
-                self.log.debug("AUDIO", f"Background audio remux: {' '.join(cmd)}")
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-                )
-                self._active_proc = proc
-                stderr_chunks: list[str] = []
-
-                def drain_stderr() -> None:
-                    assert proc.stderr is not None
-                    for err_line in proc.stderr:
-                        stderr_chunks.append(err_line)
-
-                err_thread = threading.Thread(target=drain_stderr, daemon=True)
-                err_thread.start()
-
-                total_us = int((self.info.duration or 0) * 1_000_000)
-                last_pct = -10
-                last_print = time.monotonic()
-
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    line = line.strip()
-                    if line.startswith("out_time_us=") and total_us > 0:
-                        try:
-                            cur_us = int(line.split("=", 1)[1])
-                            pct = min(99, max(0, int((cur_us * 100) / total_us)))
-                            now = time.monotonic()
-                            if pct >= last_pct + 10 or (now - last_print >= 2.0 and pct != last_pct):
-                                self.log.info(f"\nPreparing {target.label} audio... {pct}%")
-                                last_pct = pct
-                                last_print = now
-                        except ValueError:
-                            pass
-
-                proc.wait()
-                err_thread.join(timeout=2)
-                self._active_proc = None
-                stderr_data = "".join(stderr_chunks)
-                if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-                    raise RuntimeError((stderr_data or "ffmpeg audio remux failed").strip()[-300:])
-
-                self.cache[target.audio_ordinal] = out_path
-                self.log.info(f"\nPreparing {target.label} audio... 100%")
-                self.ready_queue.put((target, out_path))
+                self.ready_queue.put((target, out_path, mode, container))
             except Exception as err:
-                self.ready_queue.put((None, str(err)))
+                self.ready_queue.put((None, str(err), mode, container))
             finally:
                 with self._lock:
                     self.busy = False
@@ -1506,6 +1728,8 @@ def _offer_image_sub_burn(
     info: MediaInfo,
     selected_audio: AudioTrack | None,
     ffmpeg_bin: str | None,
+    temp_dir: Path | None = None,
+    log: VerboseLogger | None = None,
 ) -> Path | None:
     """Warn about image-based subtitle and optionally burn into H.264 MP4 after confirmation."""
     print(
@@ -1515,10 +1739,12 @@ def _offer_image_sub_burn(
     if not ffmpeg_bin:
         print("ffmpeg is required to burn subtitles into the video. Skipping subtitle.")
         return None
-    est_min = max(1, int((info.duration or 600) / 60 * 0.6))
-    est_max = max(est_min + 1, int((info.duration or 600) / 60 * 1.4))
+    enc = detect_best_h264_encoder(ffmpeg_bin, log)
+    factor = 0.25 if enc != "libx264" else 0.7
+    est_min = max(1, int((info.duration or 600) / 60 * factor))
+    est_max = max(est_min + 1, int((info.duration or 600) / 60 * factor * 2.0))
     choice = input(
-        f"Burn this subtitle into the video via ffmpeg? (Requires full H.264 re-encode, rough estimate ~{est_min}-{est_max} min) [y/N]: "
+        f"Burn this subtitle into the video via ffmpeg ({enc})? (Requires full re-encode, rough estimate ~{est_min}-{est_max} min) [y/N]: "
     ).strip().lower()
     if choice != "y":
         return None
@@ -1530,6 +1756,43 @@ def _offer_image_sub_burn(
         copy_video_transcode_audio=False,
         audio_ordinal=audio_ord,
         burn_sub_ordinal=sub_track.sub_ordinal,
+        temp_dir=temp_dir,
+        log=log,
+    )
+
+
+def _offer_text_sub_burn(
+    sub_track: SubtitleTrack,
+    info: MediaInfo,
+    selected_audio: AudioTrack | None,
+    ffmpeg_bin: str | None,
+    temp_dir: Path,
+    log: VerboseLogger,
+) -> Path | None:
+    """Offer to burn a text subtitle into video using ffmpeg subtitles= filter."""
+    if not ffmpeg_bin or not sub_track.vtt_path or not sub_track.vtt_path.exists():
+        print("Cannot burn subtitle (ffmpeg or converted VTT missing).")
+        return None
+    enc = detect_best_h264_encoder(ffmpeg_bin, log)
+    factor = 0.25 if enc != "libx264" else 0.7
+    est_min = max(1, int((info.duration or 600) / 60 * factor))
+    est_max = max(est_min + 1, int((info.duration or 600) / 60 * factor * 2.0))
+    choice = input(
+        f"Burn '{sub_track.label}' into the video via ffmpeg ({enc})? "
+        f"(Requires re-encode, rough estimate ~{est_min}-{est_max} min) [y/N]: "
+    ).strip().lower()
+    if choice != "y":
+        return None
+    audio_ord = selected_audio.audio_ordinal if selected_audio else 0
+    return _run_ffmpeg_conversion(
+        ffmpeg_bin,
+        info.path,
+        remux_only=False,
+        copy_video_transcode_audio=False,
+        audio_ordinal=audio_ord,
+        burn_text_sub_path=sub_track.vtt_path,
+        temp_dir=temp_dir,
+        log=log,
     )
 
 
@@ -1698,6 +1961,39 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | N
     return (start, end)
 
 
+class _ExclusiveThreadedWSGIServer(ThreadedWSGIServer):
+    """ThreadedWSGIServer that refuses silent Windows SO_REUSEADDR port hijacking."""
+
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _find_free_port(preferred_port: int, log: VerboseLogger) -> int:
+    """Return preferred_port if exclusively bindable, else next free port nearby."""
+    for candidate in range(preferred_port, preferred_port + 25):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind(("0.0.0.0", candidate))
+            if candidate != preferred_port:
+                msg = (
+                    f"[WARN] Port {preferred_port} is already in use by another process "
+                    f"(e.g. an earlier cast.py / cast_gui.py). Using port {candidate} instead."
+                )
+                log.info(msg)
+            return candidate
+        except OSError:
+            continue
+        finally:
+            probe.close()
+    raise RuntimeError(f"No free TCP ports found in range {preferred_port}..{preferred_port + 24}.")
+
+
 class MediaServer:
     """Background HTTP server serving video variants (Range + CORS) and WebVTT subtitles."""
 
@@ -1709,7 +2005,6 @@ class MediaServer:
         subtitle_manager: SubtitleManager | None = None,
     ) -> None:
         self.file_path = file_path
-        self.port = port
         self.log = log
         self.subtitle_manager = subtitle_manager
         self.content_type = get_content_type(file_path)
@@ -1725,7 +2020,8 @@ class MediaServer:
         self._stats_lock = threading.Lock()
 
         self._app = self._build_app()
-        self._server = make_server("0.0.0.0", port, self._app, threaded=True)
+        self.port = _find_free_port(port, log)
+        self._server = _ExclusiveThreadedWSGIServer("0.0.0.0", self.port, self._app)
         self._thread = threading.Thread(
             target=self._server.serve_forever, name="media-http-server", daemon=True
         )
@@ -1932,23 +2228,54 @@ class MediaServer:
 # ---------------------------------------------------------------------------
 
 class CastEventTracker:
-    """Receives Cast receiver, media, connection, and launch error events."""
+    """Receives Cast receiver, media, connection, and launch error events with per-load tracking."""
 
     def __init__(self, log: VerboseLogger) -> None:
         self.log = log
         self.playing_event = threading.Event()
         self.error_event = threading.Event()
         self.ended_event = threading.Event()
+        self.track_confirm_event = threading.Event()
+
         self.last_error: str | None = None
+        self.load_token: int = 0
+        self.expected_content_id: str | None = None
+        self.old_session_id: int | None = None
+        self.current_content_id: str | None = None
+        self.current_session_id: int | None = None
+        self.confirmed_active_tracks: list[int] = []
+        self.last_player_state: str = "UNKNOWN"
+        self.last_idle_reason: str | None = None
+
         self._seen_active_playback = False
+        self._seen_new_load_transition = False
         self._last_active_tracks: list[int] | None = None
+        self._expected_track_ids: list[int] | None = None
+        self._lock = threading.Lock()
+
+    def begin_load(self, expected_content_id: str, old_session_id: int | None) -> int:
+        with self._lock:
+            self.load_token += 1
+            self.expected_content_id = expected_content_id
+            self.old_session_id = old_session_id
+            self.playing_event.clear()
+            self.error_event.clear()
+            self.ended_event.clear()
+            self.last_error = None
+            self._seen_active_playback = False
+            self._seen_new_load_transition = False
+            return self.load_token
 
     def reset_for_reload(self) -> None:
-        self.playing_event.clear()
-        self.error_event.clear()
-        self.ended_event.clear()
-        self.last_error = None
-        self._seen_active_playback = False
+        self.begin_load(self.expected_content_id or "", self.current_session_id)
+
+    def expect_active_tracks(self, expected_ids: list[int]) -> None:
+        with self._lock:
+            self._expected_track_ids = list(expected_ids)
+            if list(self.confirmed_active_tracks) == list(expected_ids):
+                self.track_confirm_event.set()
+            else:
+                self.track_confirm_event.clear()
 
     def new_cast_status(self, status: Any) -> None:
         self.log.debug(
@@ -1963,26 +2290,81 @@ class CastEventTracker:
         idle_reason = getattr(status, "idle_reason", None)
         cur = getattr(status, "current_time", None)
         dur = getattr(status, "duration", None)
+        content_id = getattr(status, "content_id", None)
+        session_id = getattr(status, "media_session_id", None)
         active_subs = getattr(status, "current_subtitle_tracks", None)
-        if active_subs != self._last_active_tracks:
-            self._last_active_tracks = list(active_subs) if active_subs is not None else None
-            self.log.debug(
-                "TRACKS-CAST",
-                f"activeTrackIds={active_subs} registered_tracks={len(getattr(status, 'subtitle_tracks', []) or [])}",
+        active_list = list(active_subs) if active_subs is not None else []
+
+        # Log every MediaStatus object in full when --verbose is active
+        try:
+            all_fields = {
+                k: v for k, v in vars(status).items()
+                if k != "subtitle_tracks"
+            }
+            all_fields["tracks_count"] = len(getattr(status, "subtitle_tracks", []) or [])
+            self.log.debug("MEDIA-FULL", repr(all_fields))
+        except Exception:
+            pass
+
+        with self._lock:
+            self.last_player_state = str(state or "UNKNOWN")
+            self.last_idle_reason = idle_reason
+            if content_id:
+                self.current_content_id = content_id
+            if session_id is not None:
+                self.current_session_id = session_id
+
+            # Check if this status belongs to the current expected LOAD
+            matches_expected_url = (
+                self.expected_content_id is None
+                or content_id == self.expected_content_id
             )
-        self.log.debug(
-            "MEDIA",
-            f"state={state} idle_reason={idle_reason} time={cur} duration={dur} activeSubs={active_subs}",
-        )
-        if state == "PLAYING":
-            self._seen_active_playback = True
-            self.playing_event.set()
-        elif state == "IDLE":
-            if idle_reason in ("ERROR", "INVALID_COMMAND"):
-                self.last_error = f"Media player IDLE with reason={idle_reason}"
-                self.error_event.set()
-            elif self._seen_active_playback and idle_reason in ("FINISHED", "CANCELLED"):
-                self.ended_event.set()
+            is_new_session = (
+                self.old_session_id is None
+                or (session_id is not None and session_id != self.old_session_id)
+                or self._seen_new_load_transition
+            )
+
+            if state in ("IDLE", "BUFFERING") and matches_expected_url and idle_reason != "INTERRUPTED":
+                self._seen_new_load_transition = True
+
+            if active_subs != self._last_active_tracks:
+                self._last_active_tracks = list(active_list)
+                self.log.debug(
+                    "TRACKS-CAST",
+                    f"activeTrackIds={active_list} registered_tracks={len(getattr(status, 'subtitle_tracks', []) or [])} "
+                    f"session={session_id}",
+                )
+
+            if matches_expected_url:
+                self.confirmed_active_tracks = active_list
+                if self._expected_track_ids is not None and active_list == self._expected_track_ids:
+                    self.track_confirm_event.set()
+
+            self.log.debug(
+                "MEDIA",
+                f"token={self.load_token} state={state} idle_reason={idle_reason} "
+                f"time={cur} dur={dur} sid={session_id} cid={content_id} activeSubs={active_list}",
+            )
+
+            if state == "PLAYING":
+                if matches_expected_url and session_id is not None and is_new_session:
+                    self._seen_active_playback = True
+                    self.playing_event.set()
+                elif not matches_expected_url:
+                    self.log.debug(
+                        "STALE-STATUS",
+                        f"Ignored PLAYING from old content_id={content_id} (expecting {self.expected_content_id})",
+                    )
+            elif state == "IDLE":
+                if idle_reason == "INTERRUPTED":
+                    # Old media session interrupted by our new LOAD
+                    return
+                if matches_expected_url and idle_reason in ("ERROR", "INVALID_COMMAND"):
+                    self.last_error = f"Media player IDLE with reason={idle_reason}"
+                    self.error_event.set()
+                elif matches_expected_url and self._seen_active_playback and idle_reason in ("FINISHED", "CANCELLED"):
+                    self.ended_event.set()
 
     def new_connection_status(self, status: Any) -> None:
         self.log.debug("CONN", f"connection_status={getattr(status, 'status', status)}")
@@ -1994,31 +2376,25 @@ class CastEventTracker:
         self.error_event.set()
 
 
-def discover_and_select_cast(
+def discover_cast_devices(
     tv_ip: str | None, discovery_timeout: float, log: VerboseLogger
-) -> tuple[pychromecast.Chromecast, Any]:
-    """Discover Cast devices via mDNS (or connect via --tv-ip) and return (cast, browser)."""
+) -> tuple[list[pychromecast.Chromecast], Any]:
+    """Discover Cast devices via mDNS (or build direct host entry from tv_ip)."""
     if tv_ip:
-        print(f"\n=== Connecting Directly to TV ({tv_ip}) ===")
         cast = pychromecast.get_chromecast_from_host(
             (tv_ip, 8009, None, None, f"Manual ({tv_ip})"),
             tries=3,
             retry_wait=2,
             timeout=5,
         )
-        log.debug(
-            "DISCOVERY",
-            f"Direct host cast_info={cast.cast_info}",
-        )
-        return cast, None
+        log.debug("DISCOVERY", f"Direct host cast_info={cast.cast_info}")
+        return [cast], None
 
-    print(f"\n=== Discovering Chromecast / Google TV Devices ({discovery_timeout:.0f}s) ===")
     chromecasts, browser = pychromecast.get_chromecasts(
         timeout=discovery_timeout,
         tries=2,
         retry_wait=2,
     )
-
     for cc in chromecasts:
         ci = cc.cast_info
         log.debug(
@@ -2026,6 +2402,20 @@ def discover_and_select_cast(
             f"name={ci.friendly_name!r} model={ci.model_name!r} "
             f"host={ci.host}:{ci.port} cast_type={ci.cast_type!r} uuid={ci.uuid}",
         )
+    return chromecasts, browser
+
+
+def discover_and_select_cast(
+    tv_ip: str | None, discovery_timeout: float, log: VerboseLogger
+) -> tuple[pychromecast.Chromecast, Any]:
+    """Discover Cast devices via mDNS (or connect via --tv-ip) and return (cast, browser)."""
+    if tv_ip:
+        print(f"\n=== Connecting Directly to TV ({tv_ip}) ===")
+        devices, browser = discover_cast_devices(tv_ip, discovery_timeout, log)
+        return devices[0], browser
+
+    print(f"\n=== Discovering Chromecast / Google TV Devices ({discovery_timeout:.0f}s) ===")
+    chromecasts, browser = discover_cast_devices(None, discovery_timeout, log)
 
     if not chromecasts:
         print("[FAIL] No Cast devices found via mDNS.")
@@ -2089,7 +2479,7 @@ def get_position_and_duration(
 
 
 class PlaybackSession:
-    """Coordinates active audio/subtitle state, Cast reloads, and live track switching."""
+    """Coordinates active audio/subtitle state, Cast reloads, and verified track switching."""
 
     def __init__(
         self,
@@ -2106,6 +2496,13 @@ class PlaybackSession:
         active_sub: SubtitleTrack | None,
         burned_subs: bool,
         log: VerboseLogger,
+        sub_mode: str = "auto",
+        temp_dir: Path | None = None,
+        remote_url: str | None = None,
+        confirm_audio_transcode: Callable[[AudioTrack], bool] | None = None,
+        confirm_image_burn: Callable[[SubtitleTrack], bool] | None = None,
+        confirm_text_burn: Callable[[SubtitleTrack], bool] | None = None,
+        audio_progress_callback: Callable[[int, str], None] | None = None,
     ) -> None:
         self.mc = mc
         self.media_server = media_server
@@ -2117,13 +2514,23 @@ class PlaybackSession:
         self.port = port
         self.video_title = video_title
         self.active_audio = active_audio
-        self.active_sub = active_sub
+        self.active_sub = active_sub  # Requested subtitle track
+        self.confirmed_sub_id: int | None = None  # Confirmed by TV activeTrackIds
+        self.sub_unconfirmed: bool = False
         self.burned_subs = burned_subs
         self.log = log
+        self.sub_mode = sub_mode
+        self.temp_dir = temp_dir
+        self.remote_url = remote_url
+        self.confirm_audio_transcode = confirm_audio_transcode
+        self.confirm_image_burn = confirm_image_burn
+        self.confirm_text_burn = confirm_text_burn
+        self.audio_progress_callback = audio_progress_callback
 
         self.current_served_path: Path = media_server.file_path
         self.sub_enabled_at: float | None = None
         self.sub_requests_baseline: int = 0
+        self.audio_transcode_prefs: dict[int, bool] = {}
 
     def build_media_info(self) -> dict[str, Any]:
         if self.burned_subs:
@@ -2169,23 +2576,46 @@ class PlaybackSession:
         current_time: float | None = None,
         wait_timeout: float = 25.0,
     ) -> bool:
-        self.current_served_path = file_path
-        audio_ord = audio_track.audio_ordinal if audio_track else 0
-        audio_key = f"a{audio_ord}"
-        self.media_server.register_video_variant(audio_key, file_path)
+        old_session_id = self.tracker.current_session_id
+        if self.remote_url:
+            video_url = self.remote_url
+            content_type = get_content_type(file_path)
+            media_info: dict[str, Any] = {}
+            load_token = self.tracker.begin_load(video_url, old_session_id)
+        else:
+            self.current_served_path = file_path
+            audio_ord = audio_track.audio_ordinal if audio_track else 0
+            audio_key = str(audio_ord)
+            self.media_server.register_video_variant(audio_key, file_path)
 
-        stat = file_path.stat()
-        delay_ms = int(round(self.sub_manager.get_delay() * 1000))
-        media_id = hashlib.sha1(
-            f"{file_path}:{stat.st_size}:{stat.st_mtime_ns}:{delay_ms}".encode("utf-8")
-        ).hexdigest()[:10]
-        video_url = f"http://{self.laptop_ip}:{self.port}/video?a={audio_ord}&v={media_id}"
-        content_type = get_content_type(file_path)
+            stat = file_path.stat()
+            delay_ms = int(round(self.sub_manager.get_delay() * 1000))
+            media_id = hashlib.sha1(
+                f"{file_path}:{stat.st_size}:{stat.st_mtime_ns}:{delay_ms}".encode("utf-8")
+            ).hexdigest()[:10]
+            next_token = self.tracker.load_token + 1
+            video_url = (
+                f"http://{self.laptop_ip}:{self.port}/video"
+                f"?a={audio_ord}&v={media_id}&load={next_token}"
+            )
+            load_token = self.tracker.begin_load(video_url, old_session_id)
+            content_type = get_content_type(file_path)
+            media_info = self.build_media_info()
 
-        self.tracker.reset_for_reload()
-        media_info = self.build_media_info()
+        load_payload = {
+            "loadToken": load_token,
+            "contentId": video_url,
+            "contentType": content_type,
+            "currentTime": current_time,
+            "streamType": "BUFFERED",
+            "title": self.video_title,
+            "media_info": media_info,
+        }
+        self.log.debug("CAST-LOAD", json.dumps(load_payload, default=str))
 
-        self.log.debug("CAST", f"Loading {video_url} ({content_type}) at t={current_time}")
+        self.confirmed_sub_id = None
+        self.sub_unconfirmed = False
+
         self.mc.play_media(
             video_url,
             content_type,
@@ -2210,49 +2640,171 @@ class PlaybackSession:
         if not self.tracker.playing_event.is_set():
             return False
 
-        if self.active_sub and self.active_sub.is_convertible and not self.active_sub.failed and not self.burned_subs:
+        # Re-apply and verify subtitle selection against the NEW media session
+        if (
+            self.active_sub
+            and self.active_sub.is_convertible
+            and not self.active_sub.failed
+            and not self.burned_subs
+        ):
             self.activate_subtitle(self.active_sub)
+        elif (
+            self.active_sub is None
+            and not self.burned_subs
+            and self.tracker.confirmed_active_tracks
+        ):
+            self.verify_subtitle_state([], timeout=2.0)
         return True
 
-    def activate_subtitle(self, track: SubtitleTrack | None) -> None:
+    def verify_subtitle_state(self, expected_ids: list[int], timeout: float = 3.0) -> bool:
+        """Wait for TV status activeTrackIds to match expected_ids, with 1 retry."""
+        for attempt in range(2):
+            self.tracker.expect_active_tracks(expected_ids)
+            if expected_ids:
+                self.mc.enable_subtitle(expected_ids[0])
+            else:
+                self.mc.disable_subtitle()
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.tracker.track_confirm_event.wait(timeout=0.35):
+                    return True
+                try:
+                    self.mc.update_status()
+                except Exception:
+                    pass
+            if attempt == 0:
+                self.log.debug(
+                    "SUB-VERIFY",
+                    f"Attempt 1 did not confirm activeTrackIds={expected_ids} "
+                    f"(TV reported {self.tracker.confirmed_active_tracks}); retrying once...",
+                )
+        return self.tracker.confirmed_active_tracks == expected_ids
+
+    def activate_subtitle(self, track: SubtitleTrack | None) -> bool:
+        """Enable or disable subtitle track and verify TV confirmation."""
         if self.burned_subs:
             self.log.info("\n[Subs] Subtitles are burned into the video stream.")
-            return
+            return True
         if track is None:
             self.active_sub = None
             self.sub_enabled_at = None
-            self.mc.disable_subtitle()
-            self.log.info("\n[Subs] Subtitles: Off")
-            return
+            ok = self.verify_subtitle_state([], timeout=3.0)
+            if ok:
+                self.confirmed_sub_id = None
+                self.sub_unconfirmed = False
+                self.log.info("\n[Subs] Confirmed Off by TV.")
+            else:
+                self.sub_unconfirmed = True
+                self.log.info(
+                    f"\n[Subs] [WARN] TV did not confirm disabling subtitles "
+                    f"(reported activeTrackIds={self.tracker.confirmed_active_tracks})."
+                )
+            return ok
+
         if track.is_image:
             ffmpeg_bin = shutil.which("ffmpeg")
-            burned = _offer_image_sub_burn(track, self.info, self.active_audio, ffmpeg_bin)
+            if self.confirm_image_burn is not None:
+                if not self.confirm_image_burn(track):
+                    self.log.info("\n[Subs] Skipped image-based subtitle.")
+                    return False
+                burned = (
+                    _run_ffmpeg_conversion(
+                        ffmpeg_bin,
+                        self.info.path,
+                        remux_only=False,
+                        copy_video_transcode_audio=False,
+                        audio_ordinal=(self.active_audio.audio_ordinal if self.active_audio else 0),
+                        burn_sub_ordinal=track.sub_ordinal,
+                        temp_dir=self.temp_dir,
+                        log=self.log,
+                    )
+                    if ffmpeg_bin
+                    else None
+                )
+            else:
+                burned = _offer_image_sub_burn(
+                    track, self.info, self.active_audio, ffmpeg_bin, temp_dir=self.temp_dir, log=self.log
+                )
             if burned is not None:
                 pos, _, _ = get_position_and_duration(self.mc, self.info.duration)
                 self.burned_subs = True
                 self.active_sub = None
+                self.confirmed_sub_id = None
                 self.log.info("\n[Subs] Reloading video with burned-in image subtitle...")
                 self.load_video(burned, self.active_audio, current_time=pos)
-            else:
-                self.log.info("\n[Subs] Skipped image-based subtitle.")
-            return
-        if not track.is_convertible or track.failed:
-            self.log.info(f"\n[Subs] Subtitle #{track.track_id} ({track.label}) is unavailable.")
-            return
+                return True
+            self.log.info("\n[Subs] Skipped image-based subtitle.")
+            return False
 
-        # Ensure background conversion finished if needed
-        if not track.ready_event.is_set():
-            self.log.info(f"\n[Subs] Waiting briefly for {track.label} subtitle extraction...")
-            track.ready_event.wait(timeout=12.0)
-        if track.failed:
-            self.log.info(f"\n[Subs] Subtitle #{track.track_id} failed conversion; skipping.")
-            return
+        if not track.is_convertible or track.failed or not track.vtt_path or not track.vtt_path.exists():
+            self.log.info(f"\n[Subs] Subtitle #{track.track_id} ({track.label}) is unavailable.")
+            return False
 
         self.active_sub = track
         self.sub_requests_baseline = self.media_server.sub_request_count
         self.sub_enabled_at = time.monotonic()
-        self.mc.enable_subtitle(track.track_id)
-        self.log.info(f"\n[Subs] Enabled: {track.label}")
+
+        confirmed = self.verify_subtitle_state([track.track_id], timeout=3.0)
+        if confirmed:
+            self.confirmed_sub_id = track.track_id
+            self.sub_unconfirmed = False
+            self.log.info(f"\n[Subs] Confirmed active on TV: {track.label} (trackId={track.track_id})")
+            return True
+
+        self.sub_unconfirmed = True
+        self.confirmed_sub_id = (
+            self.tracker.confirmed_active_tracks[0]
+            if self.tracker.confirmed_active_tracks
+            else None
+        )
+        self.log.info(
+            f"\n[Subs] [WARN] TV did NOT confirm subtitle '{track.label}' (trackId={track.track_id}); "
+            f"TV reported activeTrackIds={self.tracker.confirmed_active_tracks}."
+        )
+        if self.sub_mode == "auto":
+            self._handle_sideload_failure_burn_offer(track)
+        return False
+
+    def _handle_sideload_failure_burn_offer(self, track: SubtitleTrack) -> None:
+        """In auto mode, offer burn-in if TV never fetched/confirmed sideloaded WebVTT."""
+        if self.burned_subs or self.remote_url:
+            return
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if self.confirm_text_burn is not None:
+            if not self.confirm_text_burn(track):
+                return
+            burned = (
+                _run_ffmpeg_conversion(
+                    ffmpeg_bin,
+                    self.info.path,
+                    remux_only=False,
+                    copy_video_transcode_audio=False,
+                    audio_ordinal=(self.active_audio.audio_ordinal if self.active_audio else 0),
+                    burn_text_sub_path=track.vtt_path,
+                    temp_dir=self.temp_dir,
+                    log=self.log,
+                )
+                if ffmpeg_bin and track.vtt_path
+                else None
+            )
+        else:
+            burned = _offer_text_sub_burn(
+                track,
+                self.info,
+                self.active_audio,
+                ffmpeg_bin,
+                self.temp_dir or Path(tempfile.gettempdir()),
+                self.log,
+            )
+        if burned is not None:
+            pos, _, _ = get_position_and_duration(self.mc, self.info.duration)
+            self.burned_subs = True
+            self.active_sub = None
+            self.confirmed_sub_id = None
+            self.sub_unconfirmed = False
+            self.log.info("\n[Subs] Reloading video with burned-in subtitle...")
+            self.load_video(burned, self.active_audio, current_time=pos)
 
     def check_subtitle_fetch_diagnostic(self) -> None:
         if self.sub_enabled_at is None:
@@ -2262,7 +2814,7 @@ class PlaybackSession:
         if self.media_server.sub_request_count <= self.sub_requests_baseline:
             self.log.info(
                 "\n[DIAGNOSTIC] Subtitles were enabled on the TV, but the TV NEVER requested /sub/*.vtt.\n"
-                "             This usually indicates a CORS header, Content-Type (text/vtt), or network issue."
+                "             This usually indicates a CORS header, Content-Type (text/vtt), or receiver limitation."
             )
         self.sub_enabled_at = None
 
@@ -2277,58 +2829,71 @@ class PlaybackSession:
             self.mc.disable_subtitle()
             time.sleep(0.2)
             self.mc.enable_subtitle(self.active_sub.track_id)
-            # Check briefly whether the TV re-fetched /sub/<id>.vtt live
             wait_end = time.monotonic() + 1.8
             while time.monotonic() < wait_end:
                 if self.media_server.sub_request_count > before_count:
                     self.log.debug("SUB", "TV re-fetched WebVTT live after delay change.")
+                    self.verify_subtitle_state([self.active_sub.track_id], timeout=2.0)
                     return
                 time.sleep(0.15)
-            # Receiver cached the VTT in memory for the current load -> reload at current position
             pos, _, _ = get_position_and_duration(self.mc, self.info.duration)
             self.log.debug("SUB", "TV cached VTT in session; reloading at current position with updated delay URL.")
             self.load_video(self.current_served_path, self.active_audio, current_time=pos)
+
+    def _determine_audio_transcode(self, target: AudioTrack) -> bool:
+        if target.audio_ordinal in self.audio_transcode_prefs:
+            return self.audio_transcode_prefs[target.audio_ordinal]
+        transcode_aac = False
+        if target.codec.lower() not in SAFE_AUDIO_CODECS:
+            if self.confirm_audio_transcode is not None:
+                transcode_aac = self.confirm_audio_transcode(target)
+            else:
+                ans = input(
+                    f"\n[Audio] Track '{target.label}' uses {target.codec.upper()} "
+                    "(may not play on TV). Transcode just audio to AAC (-c:a aac -ac 2)? [y/N]: "
+                ).strip().lower()
+                transcode_aac = (ans == "y")
+        self.audio_transcode_prefs[target.audio_ordinal] = transcode_aac
+        return transcode_aac
 
     def request_audio_switch(self, target: AudioTrack) -> None:
         if self.active_audio and target.audio_ordinal == self.active_audio.audio_ordinal:
             self.log.info(f"\n[Audio] Already playing: {target.label}")
             return
 
-        if target.audio_ordinal in self.audio_manager.cache:
-            cached_path = self.audio_manager.cache[target.audio_ordinal]
+        transcode_aac = self._determine_audio_transcode(target)
+        key = self.audio_manager.cache_key(target, transcode_aac)
+        if key in self.audio_manager.cache and self.audio_manager.cache[key].exists():
+            cached_path = self.audio_manager.cache[key]
             pos, _, _ = get_position_and_duration(self.mc, self.info.duration)
             self.active_audio = target
-            self.log.info(f"\n[Audio] Switching (cached) to {target.label} at {format_seconds(pos)}...")
+            self.log.info(f"\n[Audio] Switching (cached {key[2].upper()}) to {target.label} at {format_seconds(pos)}...")
             self.load_video(cached_path, target, current_time=pos)
             return
 
-        transcode_aac = False
-        if target.codec.lower() not in SAFE_AUDIO_CODECS:
-            ans = input(
-                f"\n[Audio] Track '{target.label}' uses {target.codec.upper()} "
-                "(may not play on TV). Transcode just audio to AAC (-c:a aac -ac 2)? [y/N]: "
-            ).strip().lower()
-            transcode_aac = (ans == "y")
-
-        started = self.audio_manager.start_prepare_async(target, transcode_to_aac=transcode_aac)
+        started = self.audio_manager.start_prepare_async(
+            target,
+            transcode_to_aac=transcode_aac,
+            progress_callback=self.audio_progress_callback,
+        )
         if not started:
             self.log.info("\n[Audio] Another audio track preparation is already in progress.")
         else:
-            self.log.info(f"\n[Audio] Preparing {target.label} in background (controls stay active)...")
+            self.log.info(f"\n[Audio] Preparing {target.label} ({key[2].upper()}) in background (controls stay active)...")
 
     def poll_pending_audio_swap(self) -> None:
         try:
             item = self.audio_manager.ready_queue.get_nowait()
         except queue.Empty:
             return
-        target, payload = item
+        target, payload, _mode, container = item
         if target is None:
             self.log.info(f"\n[Audio] Failed preparing audio track: {payload}")
             return
         assert isinstance(payload, Path)
         pos, _, _ = get_position_and_duration(self.mc, self.info.duration)
         self.active_audio = target
-        self.log.info(f"\n[Audio] Swapping to {target.label} at {format_seconds(pos)}...")
+        self.log.info(f"\n[Audio] Swapping to {target.label} ({container.upper()}) at {format_seconds(pos)}...")
         ok = self.load_video(payload, target, current_time=pos)
         if ok:
             self.log.info(f"[Audio] Now playing: {target.label} ({target.codec})")
@@ -2343,10 +2908,14 @@ class PlaybackSession:
         )
         if self.burned_subs:
             sub_str = "Burned-in"
-        elif self.active_sub:
+        elif self.confirmed_sub_id is not None:
+            trk = self.sub_manager.get_track(self.confirmed_sub_id)
+            lbl = trk.label if trk else f"#{self.confirmed_sub_id}"
             delay = self.sub_manager.get_delay()
             delay_part = f" ({delay:+.1f}s)" if abs(delay) >= 1e-6 else ""
-            sub_str = f"{self.active_sub.label}{delay_part}"
+            sub_str = f"{lbl}{delay_part}"
+        elif self.active_sub and self.sub_unconfirmed:
+            sub_str = f"Off [TV rejected {self.active_sub.label}]"
         else:
             sub_str = "Off"
         return f"Audio: {audio_str} | Subs: {sub_str}"
@@ -2574,75 +3143,102 @@ def _run_windows_interactive_loop(
     cmd_buf = ""
     last_draw = 0.0
     last_status_poll = time.monotonic()
+    last_remux_pct = -1
+    was_busy = False
     instant_keys = {"p", "f", "b", "q", "a", "A", "t", "T", "[", "]"}
 
     try:
         while not session.tracker.ended_event.is_set() and not session.tracker.error_event.is_set():
-            now = time.monotonic()
+            try:
+                now = time.monotonic()
 
-            session.poll_pending_audio_swap()
-            session.check_subtitle_fetch_diagnostic()
+                session.poll_pending_audio_swap()
+                session.check_subtitle_fetch_diagnostic()
 
-            if now - last_status_poll >= 10.0:
-                try:
-                    session.mc.update_status()
-                except Exception:
-                    pass
-                last_status_poll = now
+                if now - last_status_poll >= 10.0:
+                    try:
+                        session.mc.update_status()
+                    except Exception as err:
+                        log.debug("POLL", f"update_status error: {err}")
+                    last_status_poll = now
 
-            if not cmd_buf and (now - last_draw >= 1.0):
-                pos, dur, state = get_position_and_duration(session.mc, session.info.duration)
-                line = (
-                    f"\r  [{state:<9}] {format_seconds(pos)} / {format_seconds(dur)} "
-                    f"| {session.status_summary()} | ({short_cmds}): "
-                )
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                last_draw = now
-
-            if msvcrt.kbhit():
-                ch = msvcrt.getwch()
-                if ch in ("\x00", "\xe0"):
-                    _ = msvcrt.getwch()
-                    continue
-                if ch == "\x03":  # Ctrl+C
-                    raise KeyboardInterrupt
-                if ch in ("\r", "\n"):
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-                    if cmd_buf.strip():
-                        keep_going = _execute_control_command(cmd_buf, session, log)
-                        cmd_buf = ""
-                        if not keep_going:
-                            break
-                    cmd_buf = ""
-                    last_draw = 0.0
-                elif ch == "\b":
-                    if cmd_buf:
-                        cmd_buf = cmd_buf[:-1]
-                        sys.stdout.write("\b \b")
+                is_busy = session.audio_manager.busy
+                if is_busy:
+                    pct = session.audio_manager.progress_pct
+                    lbl = session.audio_manager.progress_label or "audio"
+                    if not was_busy or pct != last_remux_pct:
+                        sys.stdout.write(f"\r  Preparing {lbl} audio... {pct}%   ")
                         sys.stdout.flush()
+                        last_remux_pct = pct
+                    was_busy = True
                 else:
-                    if not cmd_buf and ch in instant_keys:
-                        sys.stdout.write(ch + "\n")
+                    if was_busy:
+                        sys.stdout.write("\n")
                         sys.stdout.flush()
-                        keep_going = _execute_control_command(ch, session, log)
-                        if not keep_going:
-                            break
+                        was_busy = False
+                        last_remux_pct = -1
                         last_draw = 0.0
-                    elif not cmd_buf and ch.lower() in ("p", "f", "b", "q"):
-                        sys.stdout.write(ch + "\n")
+
+                    if not cmd_buf and (now - last_draw >= 1.0):
+                        pos, dur, state = get_position_and_duration(session.mc, session.info.duration)
+                        line = (
+                            f"\r  [{state:<9}] {format_seconds(pos)} / {format_seconds(dur)} "
+                            f"| {session.status_summary()} | ({short_cmds}): "
+                        )
+                        sys.stdout.write(line)
                         sys.stdout.flush()
-                        keep_going = _execute_control_command(ch.lower(), session, log)
-                        if not keep_going:
-                            break
+                        last_draw = now
+
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        _ = msvcrt.getwch()
+                        continue
+                    if ch == "\x03":  # Ctrl+C
+                        raise KeyboardInterrupt
+                    if ch in ("\r", "\n"):
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                        if cmd_buf.strip():
+                            keep_going = _execute_control_command(cmd_buf, session, log)
+                            cmd_buf = ""
+                            if not keep_going:
+                                break
+                        cmd_buf = ""
                         last_draw = 0.0
+                    elif ch == "\b":
+                        if cmd_buf:
+                            cmd_buf = cmd_buf[:-1]
+                            sys.stdout.write("\b \b")
+                            sys.stdout.flush()
                     else:
-                        cmd_buf += ch
-                        sys.stdout.write(ch)
-                        sys.stdout.flush()
-            else:
-                time.sleep(0.08)
+                        if not cmd_buf and ch in instant_keys:
+                            sys.stdout.write(ch + "\n")
+                            sys.stdout.flush()
+                            keep_going = _execute_control_command(ch, session, log)
+                            if not keep_going:
+                                break
+                            last_draw = 0.0
+                        elif not cmd_buf and ch.lower() in ("p", "f", "b", "q"):
+                            sys.stdout.write(ch + "\n")
+                            sys.stdout.flush()
+                            keep_going = _execute_control_command(ch.lower(), session, log)
+                            if not keep_going:
+                                break
+                            last_draw = 0.0
+                        else:
+                            cmd_buf += ch
+                            sys.stdout.write(ch)
+                            sys.stdout.flush()
+                else:
+                    time.sleep(0.08)
+            except KeyboardInterrupt:
+                raise
+            except Exception as err:
+                log.info(f"\n[WARN] Control loop recovered from error: {err}")
+                log.debug("LOOP-ERR", repr(err))
+                cmd_buf = ""
+                time.sleep(0.5)
     finally:
         sys.stdout.write("\n")
         sys.stdout.flush()
@@ -2657,29 +3253,382 @@ def _run_line_input_loop(
 
     def bg_poller() -> None:
         while not stop_poll.is_set() and not session.tracker.ended_event.is_set() and not session.tracker.error_event.is_set():
-            session.poll_pending_audio_swap()
-            session.check_subtitle_fetch_diagnostic()
+            try:
+                session.poll_pending_audio_swap()
+                session.check_subtitle_fetch_diagnostic()
+            except Exception as err:
+                log.debug("LINE-POLL-ERR", repr(err))
             stop_poll.wait(0.3)
 
     threading.Thread(target=bg_poller, name="line-bg-poller", daemon=True).start()
     try:
         while not session.tracker.ended_event.is_set() and not session.tracker.error_event.is_set():
-            pos, dur, state = get_position_and_duration(session.mc, session.info.duration)
             try:
-                cmd = input(f"[{state}] {format_seconds(pos)} / {format_seconds(dur)} | {session.status_summary()} > ")
-            except EOFError:
-                break
-            session.poll_pending_audio_swap()
-            if not cmd.strip():
+                pos, dur, state = get_position_and_duration(session.mc, session.info.duration)
                 try:
-                    session.mc.update_status()
-                except Exception:
-                    pass
-                continue
-            if not _execute_control_command(cmd, session, log):
-                break
+                    cmd = input(f"[{state}] {format_seconds(pos)} / {format_seconds(dur)} | {session.status_summary()} > ")
+                except EOFError:
+                    break
+                session.poll_pending_audio_swap()
+                if not cmd.strip():
+                    try:
+                        session.mc.update_status()
+                    except Exception:
+                        pass
+                    continue
+                if not _execute_control_command(cmd, session, log):
+                    break
+            except KeyboardInterrupt:
+                raise
+            except Exception as err:
+                log.info(f"\n[WARN] Control command recovered from error: {err}")
+                log.debug("LINE-ERR", repr(err))
     finally:
         stop_poll.set()
+
+
+# ---------------------------------------------------------------------------
+# Phase 0: Self-Test Mode (--selftest)
+# ---------------------------------------------------------------------------
+
+def _write_selftest_srt(path: Path, label: str, duration_sec: int = 60) -> None:
+    lines: list[str] = []
+    idx = 1
+    for sec in range(0, duration_sec, 5):
+        mm, ss = divmod(sec, 60)
+        end_sec = sec + 4
+        emm, ess = divmod(end_sec, 60)
+        lines.append(
+            f"{idx}\n"
+            f"00:{mm:02d}:{ss:02d},000 --> 00:{emm:02d}:{ess:02d},500\n"
+            f"{label} at {mm:02d}:{ss:02d}\n"
+        )
+        idx += 1
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def generate_selftest_media(
+    temp_dir: Path, ffmpeg_bin: str, log: VerboseLogger
+) -> tuple[Path, Path]:
+    """Generate 60s MKV & MP4 test clips with burned time/frame counter, 3 tones, and 2 SRTs."""
+    srt1 = temp_dir / "st_en.srt"
+    srt2 = temp_dir / "st_hi.srt"
+    _write_selftest_srt(srt1, "SUBTITLE ONE - English", 60)
+    _write_selftest_srt(srt2, "SUBTITLE TWO - Hindi", 60)
+
+    mkv_path = temp_dir / "selftest.mkv"
+    mp4_path = temp_dir / "selftest.mp4"
+
+    # Build a single-stream video+3-audio+2-sub MKV first (fast 24fps 640x360)
+    vf = (
+        "drawtext=text='TIME %{pts\\:hms}  FRAME %{n}':"
+        "fontcolor=white:fontsize=28:box=1:boxcolor=black@0.7:x=(w-text_w)/2:y=40"
+    )
+    cmd_mkv = [
+        ffmpeg_bin, "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=0x1e293b:s=640x360:r=24:d=60",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60",
+        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=60",
+        "-f", "lavfi", "-i", "sine=frequency=1320:sample_rate=48000:duration=60",
+        "-i", str(srt1),
+        "-i", str(srt2),
+        "-vf", vf,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-map", "2:a:0",
+        "-map", "3:a:0",
+        "-map", "4:0",
+        "-map", "5:0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+        "-c:s", "srt",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=LOW TONE",
+        "-metadata:s:a:1", "language=hin", "-metadata:s:a:1", "title=HIGH TONE",
+        "-metadata:s:a:2", "language=tel", "-metadata:s:a:2", "title=VERY HIGH TONE",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+        "-metadata:s:s:1", "language=hin", "-metadata:s:s:1", "title=Hindi",
+        "-disposition:a:0", "default",
+        str(mkv_path),
+    ]
+    log.debug("SELFTEST", f"Generating MKV: {' '.join(cmd_mkv)}")
+    res_mkv = subprocess.run(cmd_mkv, capture_output=True, text=True)
+    if res_mkv.returncode != 0 or not mkv_path.exists():
+        raise RuntimeError(f"Failed generating selftest MKV: {res_mkv.stderr}")
+
+    # Remux video+audio+mov_text into MP4
+    cmd_mp4 = [
+        ffmpeg_bin, "-y", "-loglevel", "error",
+        "-i", str(mkv_path),
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:1", "-map", "0:a:2",
+        "-map", "0:s:0", "-map", "0:s:1",
+        "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+        "-movflags", "+faststart",
+        str(mp4_path),
+    ]
+    log.debug("SELFTEST", f"Generating MP4: {' '.join(cmd_mp4)}")
+    res_mp4 = subprocess.run(cmd_mp4, capture_output=True, text=True)
+    if res_mp4.returncode != 0 or not mp4_path.exists():
+        raise RuntimeError(f"Failed generating selftest MP4: {res_mp4.stderr}")
+
+    return mkv_path, mp4_path
+
+
+def _ask_yes_no(prompt: str, auto_mode: bool) -> bool:
+    if auto_mode:
+        print(f"{prompt} [auto-skip visual check]")
+        return True
+    while True:
+        ans = input(f"{prompt} [y/n]: ").strip().lower()
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print("Please answer y or n.")
+
+
+def _log_step_telemetry(label: str, session: PlaybackSession) -> None:
+    tr = session.tracker
+    ms = session.media_server
+    print(
+        f"  [TV Telemetry: {label}] state={tr.last_player_state} idle_reason={tr.last_idle_reason} "
+        f"sid={tr.current_session_id} activeTrackIds={tr.confirmed_active_tracks} "
+        f"/video_reqs={ms.request_count} /sub_reqs={ms.sub_request_count} cid={tr.current_content_id}"
+    )
+
+
+def _run_selftest_for_container(
+    container_label: str,
+    src_path: Path,
+    cast: pychromecast.Chromecast,
+    laptop_ip: str,
+    port: int,
+    temp_dir: Path,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    auto_mode: bool,
+    log: VerboseLogger,
+) -> dict[str, bool]:
+    """Run the full audio + subtitle self-test suite on a single container (mkv or mp4)."""
+    print(f"\n==================== SELF-TEST: {container_label.upper()} ====================")
+    sub_dir = temp_dir / f"st_{container_label}"
+    sub_dir.mkdir(exist_ok=True)
+
+    info = inspect_media(src_path, ffprobe_bin, log)
+    print_tracks(info)
+
+    sub_mgr = SubtitleManager(src_path, info.subtitle_tracks, sub_dir, ffmpeg_bin, log)
+    sub_mgr.convert_all_sync(max_wait=15.0)
+
+    audio_mgr = AudioManager(
+        src_path, info, sub_dir, ffmpeg_bin, log, container_pref=container_label
+    )
+    a1, a2, a3 = info.audio_tracks[0], info.audio_tracks[1], info.audio_tracks[2]
+    v1 = audio_mgr.build_variant_sync(a1, transcode_to_aac=False)
+    v2 = audio_mgr.build_variant_sync(a2, transcode_to_aac=False)
+    v3 = audio_mgr.build_variant_sync(a3, transcode_to_aac=False)
+
+    srv = MediaServer(v1, port, log, subtitle_manager=sub_mgr)
+    srv.start()
+
+    tracker = CastEventTracker(log)
+    cast.register_status_listener(tracker)
+    cast.register_connection_listener(tracker)
+    cast.register_launch_error_listener(tracker)
+    mc = cast.media_controller
+    mc.register_status_listener(tracker)
+
+    session = PlaybackSession(
+        mc=mc,
+        media_server=srv,
+        tracker=tracker,
+        info=info,
+        sub_manager=sub_mgr,
+        audio_manager=audio_mgr,
+        laptop_ip=laptop_ip,
+        port=srv.port,
+        video_title=f"Selftest ({container_label.upper()})",
+        active_audio=a1,
+        active_sub=None,
+        burned_subs=False,
+        log=log,
+        sub_mode="sideload",
+        temp_dir=sub_dir,
+    )
+
+    results: dict[str, bool] = {
+        "audio_switch": False,
+        "audio_switch_back": False,
+        "sub_on": False,
+        "sub_switch": False,
+        "sub_off": False,
+        "sub_timing": False,
+        "sub_after_audio_swap": False,
+    }
+
+    try:
+        print("\n[Step 1] Loading Track 1 (440 Hz LOW TONE)...")
+        ok1 = session.load_video(v1, a1, current_time=0.0)
+        _log_step_telemetry("Track 1", session)
+        hear_low1 = ok1 and _ask_yes_no("Do you hear a LOW tone (440 Hz)?", auto_mode)
+
+        print("\n[Step 2] Switching to Track 2 (880 Hz HIGH TONE)...")
+        pos, _, _ = get_position_and_duration(mc, info.duration)
+        session.active_audio = a2
+        ok2 = session.load_video(v2, a2, current_time=pos)
+        _log_step_telemetry("Track 2", session)
+        hear_high = ok2 and _ask_yes_no("Do you now hear a HIGH tone (880 Hz)?", auto_mode)
+
+        print("\n[Step 3] Switching to Track 3 (1320 Hz VERY HIGH TONE)...")
+        pos, _, _ = get_position_and_duration(mc, info.duration)
+        session.active_audio = a3
+        ok3 = session.load_video(v3, a3, current_time=pos)
+        _log_step_telemetry("Track 3", session)
+        hear_vhigh = ok3 and _ask_yes_no("Do you now hear a VERY HIGH tone (1320 Hz)?", auto_mode)
+
+        print("\n[Step 4] Switching back to Track 1 (440 Hz LOW TONE)...")
+        pos, _, _ = get_position_and_duration(mc, info.duration)
+        session.active_audio = a1
+        ok4 = session.load_video(v1, a1, current_time=pos)
+        _log_step_telemetry("Track 1 again", session)
+        hear_low_back = ok4 and _ask_yes_no("Do you hear the LOW tone (440 Hz) again?", auto_mode)
+
+        results["audio_switch"] = bool(hear_low1 and hear_high and hear_vhigh)
+        results["audio_switch_back"] = bool(hear_low_back)
+
+        print("\n[Step 5] Enabling Subtitle 1 ('SUBTITLE ONE - English')...")
+        sub1, sub2 = info.subtitle_tracks[0], info.subtitle_tracks[1]
+        sub_req_before = srv.sub_request_count
+        sub1_ok = session.activate_subtitle(sub1)
+        time.sleep(1.5)
+        _log_step_telemetry("Sub 1 ON", session)
+        see_sub1 = sub1_ok and _ask_yes_no("Do you see 'SUBTITLE ONE - English at MM:SS' on the TV?", auto_mode)
+        results["sub_on"] = bool(see_sub1)
+
+        print("\n[Step 6] Switching live to Subtitle 2 ('SUBTITLE TWO - Hindi')...")
+        sub2_ok = session.activate_subtitle(sub2)
+        time.sleep(1.5)
+        _log_step_telemetry("Sub 2 ON", session)
+        see_sub2 = sub2_ok and _ask_yes_no("Do you see 'SUBTITLE TWO - Hindi at MM:SS' on the TV?", auto_mode)
+        results["sub_switch"] = bool(see_sub2)
+
+        timing_ok = see_sub2 and _ask_yes_no(
+            "Does the subtitle timestamp match the on-screen TIME counter?", auto_mode
+        )
+        results["sub_timing"] = bool(timing_ok)
+
+        print("\n[Step 7] Turning subtitles OFF...")
+        sub_off_ok = session.activate_subtitle(None)
+        time.sleep(1.0)
+        _log_step_telemetry("Subs OFF", session)
+        gone = sub_off_ok and _ask_yes_no("Are the subtitles gone from the TV screen?", auto_mode)
+        results["sub_off"] = bool(gone)
+
+        print("\n[Step 8] Re-enabling Subtitle 1 and swapping audio to Track 2...")
+        session.activate_subtitle(sub1)
+        pos, _, _ = get_position_and_duration(mc, info.duration)
+        session.active_audio = a2
+        swap_ok = session.load_video(v2, a2, current_time=pos)
+        time.sleep(1.5)
+        _log_step_telemetry("Sub after Audio Swap", session)
+        post_swap_ok = (
+            swap_ok
+            and session.confirmed_sub_id == sub1.track_id
+            and _ask_yes_no("Do you hear HIGH tone AND still see 'SUBTITLE ONE'?", auto_mode)
+        )
+        results["sub_after_audio_swap"] = bool(post_swap_ok)
+        if srv.sub_request_count == sub_req_before:
+            print("  [NOTE] /sub/*.vtt was pre-fetched on load (before step 5) or not fetched.")
+    finally:
+        for lst in (
+            getattr(mc, "_status_listeners", None),
+            getattr(cast.socket_client.receiver_controller, "_status_listeners", None),
+            getattr(cast.socket_client.receiver_controller, "_launch_error_listeners", None),
+            getattr(cast.socket_client, "_connection_listeners", None),
+        ):
+            if isinstance(lst, list) and tracker in lst:
+                lst.remove(tracker)
+        try:
+            mc.stop()
+        except Exception:
+            pass
+        srv.stop()
+
+    return results
+
+
+def run_selftest(args: argparse.Namespace, temp_dir: Path, log: VerboseLogger) -> int:
+    """Phase 0 self-test runner for both MKV and MP4 variants against the selected TV."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        print_ffmpeg_install_instructions()
+        return 1
+
+    print("\n=== Phase 0: Generating 60s Self-Test Media (3 Tones + 2 SRTs) ===")
+    mkv_path, mp4_path = generate_selftest_media(temp_dir, ffmpeg_bin, log)
+    print(f"Generated:\n  MKV: {mkv_path}\n  MP4: {mp4_path}")
+
+    cast, browser = discover_and_select_cast(args.tv_ip, args.discovery_timeout, log)
+    try:
+        tv_ip = cast.cast_info.host
+        laptop_ip = get_local_ip_for_target(tv_ip)
+        print(f"\nDetected active laptop LAN IP: {laptop_ip}")
+        print(f"Connecting to {cast.cast_info.friendly_name or tv_ip}...")
+        cast.wait(timeout=10)
+
+        mkv_res = _run_selftest_for_container(
+            "mkv", mkv_path, cast, laptop_ip, args.port, temp_dir, ffmpeg_bin, ffprobe_bin, args.selftest_auto, log
+        )
+        mp4_res = _run_selftest_for_container(
+            "mp4", mp4_path, cast, laptop_ip, args.port + 1, temp_dir, ffmpeg_bin, ffprobe_bin, args.selftest_auto, log
+        )
+
+        # Print summary PASS/FAIL table
+        print("\n==================== SELF-TEST SUMMARY ====================")
+        metrics = [
+            ("audio_switch", "Audio switch (1->2->3)"),
+            ("audio_switch_back", "Audio switch-back (->1)"),
+            ("sub_on", "Subtitle ON"),
+            ("sub_switch", "Subtitle switch (1->2)"),
+            ("sub_off", "Subtitle OFF"),
+            ("sub_timing", "Subtitle timing"),
+            ("sub_after_audio_swap", "Subtitle after audio swap"),
+        ]
+        print(f"{'Check':<28} | {'MKV':<6} | {'MP4':<6}")
+        print("-" * 46)
+        for key, label in metrics:
+            m_val = "PASS" if mkv_res[key] else "FAIL"
+            p_val = "PASS" if mp4_res[key] else "FAIL"
+            print(f"{label:<28} | {m_val:<6} | {p_val:<6}")
+
+        mkv_subs_ok = mkv_res["sub_on"] and mkv_res["sub_switch"]
+        mp4_subs_ok = mp4_res["sub_on"] and mp4_res["sub_switch"]
+        mkv_aud_ok = mkv_res["audio_switch"] and mkv_res["audio_switch_back"]
+        mp4_aud_ok = mp4_res["audio_switch"] and mp4_res["audio_switch_back"]
+
+        print("\nRecommendation:")
+        if mp4_subs_ok and not mkv_subs_ok:
+            print("  MP4 variants work with live subtitles; MKV sideloaded subtitles do not. Use --container mp4.")
+        elif mkv_subs_ok and mp4_subs_ok:
+            print("  Both MKV and MP4 variants work with audio switching and live sideloaded subtitles.")
+        elif (mkv_aud_ok or mp4_aud_ok) and not mkv_subs_ok and not mp4_subs_ok:
+            print(
+                "  Audio switching passes, but sideloaded WebVTT is NOT rendered by this TV on either container. "
+                "Use --sub-mode burn as the recommended subtitle mode."
+            )
+        else:
+            print("  Review failed checks above with --verbose logs to diagnose network or codec issues.")
+        return 0
+    finally:
+        try:
+            cast.disconnect(timeout=3)
+        except Exception:
+            pass
+        if browser is not None:
+            try:
+                browser.stop_discovery()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -2690,7 +3639,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Cast a local video file to a TCL Google TV (Chromecast built-in)."
     )
-    parser.add_argument("video", help="Path to the local video file to play on the TV.")
+    parser.add_argument(
+        "video",
+        nargs="?",
+        default=None,
+        help="Path to the local video file to play on the TV (not required with --selftest).",
+    )
     parser.add_argument(
         "--tv-ip",
         dest="tv_ip",
@@ -2700,8 +3654,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--port",
         type=int,
-        default=8000,
-        help="HTTP media server port on the laptop (default: 8000).",
+        default=DEFAULT_HTTP_PORT,
+        help=f"HTTP media server port on the laptop (default: {DEFAULT_HTTP_PORT}).",
     )
     parser.add_argument(
         "--discovery-timeout",
@@ -2720,15 +3674,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Select subtitle track by 1-based index, language, or 'off' (default: off unless forced track exists).",
     )
     parser.add_argument(
+        "--sub-mode",
+        choices=["auto", "sideload", "burn"],
+        default="auto",
+        help="Subtitle delivery mode: auto (sideload WebVTT, offer burn on failure), sideload, or burn (default: auto).",
+    )
+    parser.add_argument(
+        "--container",
+        choices=["auto", "mp4", "mkv"],
+        default="auto",
+        help="Normalized variant container: auto, mp4, or mkv (default: auto).",
+    )
+    parser.add_argument(
         "--list-tracks",
         action="store_true",
         help="List all audio and subtitle tracks (including external subtitle files) and exit.",
     )
     parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run Phase 0 self-test with generated 3-tone + 2-SRT MKV/MP4 test clips on your TV.",
+    )
+    parser.add_argument(
+        "--selftest-auto",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
-        help="Log discovery details, every incoming HTTP request, subtitle conversions, and Cast status messages.",
+        help="Log discovery details, LOAD payloads, every Cast MediaStatus, HTTP requests, and ffprobe outputs.",
     )
     return parser.parse_args(argv)
 
@@ -2736,11 +3712,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     log = VerboseLogger(verbose=args.verbose)
-
-    video_path = Path(args.video).expanduser().resolve()
-    if not video_path.is_file():
-        print(f"Error: Video file not found: {video_path}")
-        return 1
 
     # Handle Ctrl+C / SIGTERM cleanly
     def _handle_sigint(signum: int, frame: Any) -> None:
@@ -2756,6 +3727,19 @@ def main(argv: list[str] | None = None) -> int:
     extra_temp_files: list[Path] = []
 
     try:
+        if args.selftest:
+            check_windows_networking(args.port, log)
+            return run_selftest(args, temp_dir, log)
+
+        if not args.video:
+            print("Error: Provide a video file path, or run with --selftest.")
+            return 1
+
+        video_path = Path(args.video).expanduser().resolve()
+        if not video_path.is_file():
+            print(f"Error: Video file not found: {video_path}")
+            return 1
+
         # Startup Windows network & firewall diagnostics (skip if just listing tracks)
         if not args.list_tracks:
             check_windows_networking(args.port, log)
@@ -2772,19 +3756,37 @@ def main(argv: list[str] | None = None) -> int:
             video_path, info.subtitle_tracks, temp_dir, ffmpeg_bin, log
         )
         if not burned_subs:
-            sub_manager.start_conversion()
+            # Convert ALL convertible subtitles BEFORE LOAD so /sub/* answers instantaneously
+            sub_manager.convert_all_sync(max_wait=15.0)
+
+        # If --sub-mode burn and a convertible text subtitle was chosen upfront, offer burn-in now
+        if (
+            args.sub_mode == "burn"
+            and not burned_subs
+            and chosen_sub is not None
+            and chosen_sub.is_convertible
+            and chosen_sub.vtt_path is not None
+        ):
+            burned = _offer_text_sub_burn(
+                chosen_sub, info, chosen_audio, ffmpeg_bin, temp_dir, log
+            )
+            if burned is not None:
+                served_path = burned
+                extra_temp_files.append(burned)
+                burned_subs = True
+                chosen_sub = None
 
         audio_manager = AudioManager(
-            video_path, info, chosen_audio, served_path, temp_dir, ffmpeg_bin, log
+            video_path, info, temp_dir, ffmpeg_bin, log, container_pref=args.container
         )
 
-        # If user picked a non-default audio track on startup (and didn't transcode/burn),
-        # remux that track synchronously so the TV starts on the requested audio.
+        # NEVER serve a multi-audio file as-is: always serve a normalized single-audio variant
+        transcode_prefs: dict[int, bool] = {}
         if (
-            chosen_audio is not None
-            and chosen_audio.audio_ordinal != 0
+            not burned_subs
             and served_path == video_path
-            and len(info.audio_tracks) > 1
+            and chosen_audio is not None
+            and (len(info.audio_tracks) > 1 or args.container != "auto")
         ):
             transcode_aac = False
             if chosen_audio.codec.lower() not in SAFE_AUDIO_CODECS:
@@ -2793,16 +3795,19 @@ def main(argv: list[str] | None = None) -> int:
                     "Transcode just audio to AAC (-c:a aac -ac 2)? [y/N]: "
                 ).strip().lower()
                 transcode_aac = (ans == "y")
+            transcode_prefs[chosen_audio.audio_ordinal] = transcode_aac
             served_path = audio_manager.build_variant_sync(chosen_audio, transcode_to_aac=transcode_aac)
+            # Compensate subtitle timing if normalized variant start_time differs from source
+            var_start = audio_manager._verify_variant_with_ffprobe(served_path, chosen_audio, transcode_aac)
+            if abs(info.start_time - var_start) > 0.05:
+                comp = var_start - info.start_time
+                sub_manager.set_timestamp_compensation(comp)
+                log.debug("TIMING", f"Applied subtitle start_time compensation: {comp:+.3f}s")
 
-        # If user requested an initial convertible subtitle, give extraction a brief head start (max 3s)
-        if chosen_sub and chosen_sub.is_convertible and not chosen_sub.ready_event.is_set():
-            chosen_sub.ready_event.wait(timeout=3.0)
-
-        # 1. Start HTTP server on 0.0.0.0:8000 in a background thread
+        # 1. Start HTTP server on 0.0.0.0:8000 (or next free port) in a background thread
         media_server = MediaServer(served_path, args.port, log, subtitle_manager=sub_manager)
         media_server.start()
-        print(f"\nHTTP media server started on 0.0.0.0:{args.port}")
+        print(f"\nHTTP media server started on 0.0.0.0:{media_server.port}")
 
         # 2. Discover Cast devices (or connect directly via --tv-ip)
         cast, browser = discover_and_select_cast(
@@ -2832,13 +3837,16 @@ def main(argv: list[str] | None = None) -> int:
             sub_manager=sub_manager,
             audio_manager=audio_manager,
             laptop_ip=laptop_ip,
-            port=args.port,
+            port=media_server.port,
             video_title=video_path.stem,
             active_audio=chosen_audio,
             active_sub=chosen_sub,
             burned_subs=burned_subs,
             log=log,
+            sub_mode=args.sub_mode,
+            temp_dir=temp_dir,
         )
+        session.audio_transcode_prefs.update(transcode_prefs)
 
         # 3. Tell TV to play and wait until playback actually starts
         print("Sending play command to TV...")
@@ -2851,8 +3859,8 @@ def main(argv: list[str] | None = None) -> int:
                     "This points to a NETWORK or FIREWALL problem, NOT a video format problem."
                 )
                 print("Check:")
-                print(f"  - Windows Firewall allowing inbound TCP port {args.port}")
-                print(f"  - Whether the TV can reach {laptop_ip}:{args.port} (no hotspot client isolation / VPN)")
+                print(f"  - Windows Firewall allowing inbound TCP port {media_server.port}")
+                print(f"  - Whether the TV can reach {laptop_ip}:{media_server.port} (no hotspot client isolation / VPN)")
                 print("  - That both devices are on the same subnet")
             else:
                 print("\n[DIAGNOSTIC] The TV requested the video URL from your laptop, but playback FAILED.")
