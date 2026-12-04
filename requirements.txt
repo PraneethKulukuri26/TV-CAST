@@ -1,2 +1,2 @@
-pychromecast>=13.1.0
+pychromecast>=13.1.0,<14.0.0
 flask>=3.0.0
