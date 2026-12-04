@@ -645,9 +645,13 @@ class PlaybackSession:
                 target = min(dur, target)
 
             if self.current_hls_stream_id is not None and self.hls_manager is not None:
+                mc_dur = getattr(getattr(self.mc, "status", None), "duration", None)
+                vod_ready = (mc_dur is not None and mc_dur > 0) or self.hls_manager.is_stream_finished(
+                    self.current_hls_stream_id
+                )
                 encoded_dur = self.hls_manager.get_encoded_duration_sec(self.current_hls_stream_id)
                 rel = target - self.hls_base_offset_sec
-                if 0.0 <= rel <= max(0.0, encoded_dur - 3.0):
+                if vod_ready and 0.0 <= rel <= max(0.0, encoded_dur - 3.0):
                     self.log.info(f"Seek (HLS buffered) -> {format_seconds(target)}")
                     self.mc.seek(rel)
                     self.mc.update_status()

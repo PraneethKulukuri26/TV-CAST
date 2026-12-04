@@ -925,7 +925,7 @@ class CastController:
             self._seek_seq += 1
             seq = self._seek_seq
             self._pending_seek_target = clamped
-            self._pending_seek_deadline = time.monotonic() + 12.0
+            self._pending_seek_deadline = time.monotonic() + 18.0
             self._pending_seek_done_at = None
             self._seek_in_flight = True
             self._pending_seek_status_ts = getattr(getattr(sess.mc, "status", None), "last_updated", None)

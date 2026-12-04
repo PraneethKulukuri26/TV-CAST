@@ -207,6 +207,16 @@ class HlsStreamManager:
 
         raise RuntimeError(f"HLS playlist/segments did not become ready within {ready_timeout:.0f}s")
 
+    def is_stream_finished(self, stream_id: str) -> bool:
+        """Return True once FFmpeg has written #EXT-X-ENDLIST (completed VOD playlist)."""
+        playlist = self.hls_root / stream_id / "index.m3u8"
+        if not playlist.is_file():
+            return False
+        try:
+            return "#EXT-X-ENDLIST" in playlist.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+
     def get_encoded_duration_sec(self, stream_id: str) -> float:
         """Sum #EXTINF segment durations already written to index.m3u8."""
         playlist = self.hls_root / stream_id / "index.m3u8"
