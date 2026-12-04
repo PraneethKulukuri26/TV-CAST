@@ -68,6 +68,17 @@ class HttpServerTests(unittest.TestCase):
             self.assertIn("text/vtt", r_sub.content_type)
             self.assertIn(b"Line 1", r_sub.data)
 
+            # Query ?o= shifts cues for jumped HLS timeline without altering stored file
+            vtt.write_text(
+                "WEBVTT\n\n00:05.000 --> 00:07.000\nOld\n\n01:17:50.000 --> 01:17:52.000\nAt77m\n",
+                encoding="utf-8",
+            )
+            r_sub_off = client.get("/sub/1.vtt?d=0&o=4663000")
+            self.assertEqual(r_sub_off.status_code, 200)
+            body = r_sub_off.data.decode("utf-8")
+            self.assertNotIn("Old", body)
+            self.assertIn("00:00:07.000 --> 00:00:09.000\nAt77m", body)
+
             r_hls = client.get("/hls/s1/index.m3u8")
             self.assertEqual(r_hls.status_code, 200)
             self.assertIn(b"#EXTM3U", r_hls.data)

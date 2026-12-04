@@ -269,12 +269,14 @@ class MediaServer:
                 self._record_sub_request(client_ip, request.method, path_label, 404)
                 return Response("Subtitles unavailable", status=404)
 
-            vtt_bytes = self.subtitle_manager.get_vtt_bytes(track_id)
+            offset_ms = request.args.get("o", type=int)
+            hls_offset_sec = (max(0.0, offset_ms / 1000.0) if offset_ms is not None else None)
+            vtt_bytes = self.subtitle_manager.get_vtt_bytes(track_id, hls_offset_sec=hls_offset_sec)
             if vtt_bytes is None:
-                self._record_sub_request(client_ip, request.method, path_label, 404)
+                self._record_sub_request(client_ip, request.method, path_label, 404, offset_ms=offset_ms)
                 return Response("Subtitle track not found", status=404)
 
-            self._record_sub_request(client_ip, request.method, path_label, 200)
+            self._record_sub_request(client_ip, request.method, path_label, 200, offset_ms=offset_ms)
             headers = {"Content-Length": str(len(vtt_bytes))}
             if request.method == "HEAD":
                 return Response(status=200, content_type="text/vtt; charset=utf-8", headers=headers)
@@ -324,16 +326,23 @@ class MediaServer:
         )
 
     def _record_sub_request(
-        self, client_ip: str, method: str, path: str, status_code: int
+        self,
+        client_ip: str,
+        method: str,
+        path: str,
+        status_code: int,
+        *,
+        offset_ms: int | None = None,
     ) -> None:
         with self._stats_lock:
             self.sub_request_count += 1
             self.client_ips.add(client_ip)
             self.first_sub_request_event.set()
         delay = self.subtitle_manager.get_delay() if self.subtitle_manager else 0.0
+        off_str = f" offset={offset_ms / 1000.0:.1f}s" if offset_ms else ""
         self.log.debug(
             "HTTP-SUB",
-            f"ip={client_ip} method={method} path={path} delay={delay:+.1f}s status={status_code}",
+            f"ip={client_ip} method={method} path={path} delay={delay:+.1f}s{off_str} status={status_code}",
         )
 
     def start(self) -> None:

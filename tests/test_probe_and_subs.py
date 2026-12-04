@@ -90,6 +90,19 @@ class ProbeAndSubtitlesTests(unittest.TestCase):
         shifted = shift_webvtt_text(cleaned, 1.5)
         self.assertIn("00:00:02.500 --> 00:00:04.500", shifted)
 
+        # HLS offset normalization + dropping past cues + keeping straddling cue
+        vtt_multi = clean_webvtt_text(
+            "WEBVTT\n\n"
+            "00:55.000 --> 00:57.000\nEarly cue\n\n"
+            "01:17:42.500 --> 01:17:45.000\nStraddle cue\n\n"
+            "01:17:50.000 --> 01:17:53.000\nScene cue\n"
+        )
+        self.assertIn("00:00:55.000 --> 00:00:57.000", vtt_multi)
+        hls_shifted = shift_webvtt_text(vtt_multi, -4663.0, drop_before_zero=True)
+        self.assertNotIn("Early cue", hls_shifted)
+        self.assertIn("00:00:00.000 --> 00:00:02.000\nStraddle cue", hls_shifted)
+        self.assertIn("00:00:07.000 --> 00:00:10.000\nScene cue", hls_shifted)
+
     def test_language_and_seek_helpers(self) -> None:
         self.assertTrue(languages_match("en", "eng"))
         self.assertTrue(languages_match("deu", "ger"))

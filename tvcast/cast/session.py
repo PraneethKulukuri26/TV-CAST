@@ -195,6 +195,7 @@ class PlaybackSession:
         self.registered_sub_track_ids: set[int] = set()
         self.sub_enabled_at: float | None = None
         self.sub_requests_baseline: int = 0
+        self.load_sub_requests_baseline: int = 0
         self.audio_transcode_prefs: dict[int, bool] = {}
         self.generated_temp_files: list[Path] = []
         self._op_lock = threading.RLock()
@@ -206,10 +207,11 @@ class PlaybackSession:
         if not conv:
             return {}
         delay_ms = int(round(self.sub_manager.get_delay() * 1000))
+        hls_offset_ms = int(round(self.hls_base_offset_sec * 1000)) if self.current_hls_stream_id else 0
         tracks = []
         self.registered_sub_track_ids = {t.track_id for t in conv}
         for t in conv:
-            sub_url = f"http://{self.laptop_ip}:{self.port}/sub/{t.track_id}.vtt?d={delay_ms}"
+            sub_url = f"http://{self.laptop_ip}:{self.port}/sub/{t.track_id}.vtt?d={delay_ms}&o={hls_offset_ms}"
             tracks.append(
                 {
                     "trackId": t.track_id,
@@ -273,6 +275,7 @@ class PlaybackSession:
                 effective_current_time = current_time
             elif hls_stream_id is not None:
                 self.current_hls_stream_id = hls_stream_id
+                self.sub_manager.set_hls_offset(self.hls_base_offset_sec)
                 next_token = self.tracker.load_token + 1
                 video_url = (
                     f"http://{self.laptop_ip}:{self.port}/hls/{hls_stream_id}/index.m3u8"
@@ -284,6 +287,7 @@ class PlaybackSession:
                 effective_current_time = 0.0
             else:
                 self.current_hls_stream_id = None
+                self.sub_manager.set_hls_offset(0.0)
                 self.current_served_path = file_path
                 audio_ord = audio_track.audio_ordinal if audio_track else 0
                 audio_key = str(audio_ord)
@@ -323,6 +327,9 @@ class PlaybackSession:
             if not media_info:
                 self.registered_sub_track_ids = set()
 
+            self.load_sub_requests_baseline = (
+                self.media_server.sub_request_count if self.media_server else 0
+            )
             self.mc.play_media(
                 video_url,
                 content_type,
@@ -493,7 +500,7 @@ class PlaybackSession:
                 return self.load_video(self.current_served_path, self.active_audio, current_time=pos)
 
             self.active_sub = track
-            self.sub_requests_baseline = self.media_server.sub_request_count if self.media_server else 0
+            self.sub_requests_baseline = self.load_sub_requests_baseline
             self.sub_enabled_at = time.monotonic()
 
             confirmed = self.verify_subtitle_state([track.track_id], timeout=3.0)

@@ -33,33 +33,43 @@ def _ms_to_vtt_ts(total_ms: int) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}.{ms:03d}"
 
 
-def shift_webvtt_text(vtt_text: str, delay_sec: float) -> str:
-    """Shift all WebVTT cue timestamps by delay_sec seconds (clamped >= 0)."""
-    if abs(delay_sec) < 1e-6:
+def shift_webvtt_text(vtt_text: str, delay_sec: float, *, drop_before_zero: bool = False) -> str:
+    """Shift WebVTT cue timestamps by delay_sec seconds, optionally dropping cues ending <= 0."""
+    if abs(delay_sec) < 1e-6 and not drop_before_zero:
         return vtt_text
     shift_ms = int(round(delay_sec * 1000))
-    out_lines: list[str] = []
-    for line in vtt_text.splitlines(keepends=True):
-        stripped = line.rstrip("\r\n")
-        eol = line[len(stripped):]
-        m = _VTT_CUE_RE.match(stripped)
-        if m:
-            h1, m1, s1, ms1, h2, m2, s2, ms2, tail = m.groups()
-            t1 = _hms_to_ms(h1, m1, s1, ms1) + shift_ms
-            t2 = _hms_to_ms(h2, m2, s2, ms2) + shift_ms
-            if t2 <= 0 and t1 <= 0:
-                t1, t2 = 0, 1
-            else:
-                t1 = max(0, t1)
-                t2 = max(t1 + 1, t2)
-            out_lines.append(f"{_ms_to_vtt_ts(t1)} --> {_ms_to_vtt_ts(t2)}{tail}{eol}")
+    blocks = re.split(r"\n{2,}", vtt_text.replace("\r\n", "\n").replace("\r", "\n").strip())
+    out_blocks: list[str] = []
+
+    for blk in blocks:
+        lines = blk.split("\n")
+        ts_idx = next((i for i, ln in enumerate(lines) if _VTT_CUE_RE.match(ln.strip())), None)
+        if ts_idx is None:
+            out_blocks.append(blk)
+            continue
+
+        m = _VTT_CUE_RE.match(lines[ts_idx].strip())
+        assert m is not None
+        h1, m1, s1, ms1, h2, m2, s2, ms2, tail = m.groups()
+        t1 = _hms_to_ms(h1, m1, s1, ms1) + shift_ms
+        t2 = _hms_to_ms(h2, m2, s2, ms2) + shift_ms
+        if t2 <= 0:
+            if drop_before_zero:
+                continue
+            t1, t2 = 0, 1
         else:
-            out_lines.append(line)
-    return "".join(out_lines)
+            t1 = max(0, t1)
+            t2 = max(t1 + 1, t2)
+
+        new_lines = list(lines)
+        new_lines[ts_idx] = f"{_ms_to_vtt_ts(t1)} --> {_ms_to_vtt_ts(t2)}{tail}"
+        out_blocks.append("\n".join(new_lines))
+
+    return "\n\n".join(out_blocks) + "\n"
 
 
 def clean_webvtt_text(raw_text: str) -> str:
-    """Ensure WEBVTT header, strip ASS override/drawing tags, and drop blank cues."""
+    """Ensure WEBVTT header, normalize cue timestamps, strip ASS override tags, and drop blank cues."""
     text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not text.lstrip().startswith("WEBVTT"):
         text = "WEBVTT\n\n" + text.lstrip()
@@ -75,7 +85,13 @@ def clean_webvtt_text(raw_text: str) -> str:
         if ts_idx is None:
             cleaned_blocks.append(blk)
             continue
-        header_lines = lines[: ts_idx + 1]
+        header_lines = list(lines[: ts_idx + 1])
+        m_cue = _VTT_CUE_RE.match(header_lines[-1].strip())
+        if m_cue:
+            h1, m1, s1, ms1, h2, m2, s2, ms2, tail = m_cue.groups()
+            t1 = _hms_to_ms(h1, m1, s1, ms1)
+            t2 = max(t1 + 1, _hms_to_ms(h2, m2, s2, ms2))
+            header_lines[-1] = f"{_ms_to_vtt_ts(t1)} --> {_ms_to_vtt_ts(t2)}{tail}"
         payload_lines = []
         for pl in lines[ts_idx + 1 :]:
             stripped = _ASS_OVERRIDE_RE.sub("", pl).strip()
@@ -115,6 +131,7 @@ class SubtitleManager:
         self.log = log
         self.delay_sec = 0.0
         self.timestamp_compensation_sec = 0.0
+        self.hls_offset_sec = 0.0
         self._lock = threading.Lock()
         self._bg_thread: threading.Thread | None = None
 
@@ -370,6 +387,10 @@ class SubtitleManager:
         with self._lock:
             self.timestamp_compensation_sec = offset_sec
 
+    def set_hls_offset(self, offset_sec: float) -> None:
+        with self._lock:
+            self.hls_offset_sec = max(0.0, float(offset_sec))
+
     def wait_for_track(self, track_id: int, timeout: float = 2.0) -> SubtitleTrack | None:
         t = self.get_track(track_id)
         if not t:
@@ -379,15 +400,16 @@ class SubtitleManager:
             return None
         return t
 
-    def get_vtt_bytes(self, track_id: int) -> bytes | None:
+    def get_vtt_bytes(self, track_id: int, hls_offset_sec: float | None = None) -> bytes | None:
         t = self.wait_for_track(track_id, timeout=1.0)
         if not t or not t.vtt_path:
             return None
         text = t.vtt_path.read_text(encoding="utf-8", errors="replace")
         with self._lock:
-            total_shift = self.delay_sec + self.timestamp_compensation_sec
-        if abs(total_shift) >= 1e-6:
-            text = shift_webvtt_text(text, total_shift)
+            eff_hls_offset = self.hls_offset_sec if hls_offset_sec is None else max(0.0, float(hls_offset_sec))
+            total_shift = self.delay_sec + self.timestamp_compensation_sec - eff_hls_offset
+        if abs(total_shift) >= 1e-6 or eff_hls_offset > 0:
+            text = shift_webvtt_text(text, total_shift, drop_before_zero=(eff_hls_offset > 0))
         return text.encode("utf-8")
 
     def shift_delay(self, delta_sec: float) -> float:
