@@ -1,6 +1,12 @@
 # Laptop-to-TV Cast
 
-Cast a local video file (or video URL) from a Windows laptop to a TCL Google TV (or any Chromecast built-in device) over the local network, with multi-track audio switching and live WebVTT subtitles.
+Cast a local video file (or video URL) from a Windows laptop to **any Android TV / Google TV or Chromecast built-in device** over your local network or Windows Mobile Hotspot, with multi-track audio switching, hardware-accelerated live HLS transcoding, and live WebVTT subtitles.
+
+## Supported Devices
+
+- **Works with:** Any **Android TV / Google TV** with Chromecast built-in (Sony, TCL, Hisense, Xiaomi, OnePlus, etc.) and standalone **Chromecast / Google TV Streamer** devices (uses Google Cast mDNS `_googlecast._tcp.local.` on TCP port `8009`).
+- **Not supported natively:** TVs without Google Cast (e.g., Samsung Tizen, LG webOS, Roku TV, Fire TV) unless connected through a Chromecast / Google TV device.
+- **Codec compatibility:** TV hardware decoders vary for HEVC/x265, 10-bit, and AC3/EAC3/DTS audio. Using **HLS** stream mode transcodes on the fly to standard 8-bit **H.264 + AAC** for reliable playback across all Android TV and Chromecast devices.
 
 ## Architecture
 
@@ -10,8 +16,8 @@ The codebase is organized as a layered package (`tvcast/`) with backwards-compat
 - `tvcast/config.py`, `models.py`, `logging_utils.py`, `concurrency.py`: Domain models, cooperative `CancellationToken` + `ProcessRegistry`, and `SingleWriterExecutor` serialized Cast command queue.
 - `tvcast/network.py`: Windows network profile / firewall checks and active LAN IP detection.
 - `tvcast/media/`: `ffprobe` inspection (`probe.py`), hardware-accelerated FFmpeg transcode/burn-in (`ffmpeg.py`), WebVTT cleaning/delay (`subtitles.py`), cancel-and-replace single-audio builder (`audio.py`), and optional HLS streaming (`hls.py`).
-- `tvcast/server/http_server.py`: Flask HTTP media server supporting Byte-Range (`206`), CORS, `/sub/*.vtt`, and `/hls/*`.
-- `tvcast/cast/`: Cast mDNS discovery & fresh device factory (`discovery.py`), thread-safe `CastEventTracker` (`tracker.py`), and `PlaybackSession` (`session.py`).
+- `tvcast/server/http_server.py`: Threaded HTTP/1.1 keep-alive Flask media server supporting Byte-Range (`206`), CORS, `/sub/*.vtt`, and `/hls/*`.
+- `tvcast/cast/`: Cast mDNS discovery & host-based device factory (`discovery.py`), thread-safe `CastEventTracker` (`tracker.py`), and `PlaybackSession` (`session.py`).
 - `tvcast/cli/` & `tvcast/gui/`: Terminal controls / self-test suite and Tkinter desktop remote controller (`CastController` + `CastRemoteGUI`).
 
 ## Prerequisites (Windows)
@@ -39,7 +45,7 @@ pip install -r requirements.txt
 ```powershell
 .\.venv\Scripts\python.exe cast_gui.py
 ```
-Load a local video file or paste a video URL to inspect its video format, audio language count/tracks, and subtitles, then cast and control playback (Play/Pause, `-30s`/`-5s`/`+5s`/`+30s`, seek bar, audio switching, live subtitle switching, subtitle delay, volume) without playing video locally. Includes Container (`auto`/`mp4`/`mkv`), Stream Mode (`file`/`hls`), and Fast Start pass-through controls.
+Load a local video file or paste a video URL to inspect its video format, audio language count/tracks, and subtitles, then cast and control playback (Play/Pause, `-30s`/`-5s`/`+5s`/`+30s`, seek bar, audio switching, live subtitle switching, subtitle delay, volume) without playing video locally. Includes Container (`auto`/`mp4`/`mkv`), Stream Mode (`file`/`hls`), Quality (`Balanced (4M)` / `Hotspot (2.5M)` / `High (6M)`), and Fast Start pass-through controls. Session diagnostics are automatically written to `logs/tvcast_gui_*.log`.
 
 ### Option B: CLI
 ```powershell
