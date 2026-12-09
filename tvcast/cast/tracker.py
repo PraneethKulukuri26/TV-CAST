@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tvcast.logging_utils import VerboseLogger
+
+if TYPE_CHECKING:
+    from tvcast.power import SleepInhibitor
 
 
 class CastEventTracker:
     """Receives Cast receiver, media, connection, and launch error events with per-load tracking."""
 
-    def __init__(self, log: VerboseLogger) -> None:
+    def __init__(self, log: VerboseLogger, sleep_inhibitor: SleepInhibitor | None = None) -> None:
         self.log = log
+        self.sleep_inhibitor = sleep_inhibitor
         self.playing_event = threading.Event()
         self.error_event = threading.Event()
         self.ended_event = threading.Event()
@@ -88,6 +92,7 @@ class CastEventTracker:
         except Exception:
             pass
 
+        power_action: str | None = None
         with self._lock:
             matches_expected_url = (
                 self.expected_content_id is None
@@ -108,6 +113,10 @@ class CastEventTracker:
                     self.current_session_id = session_id
                 if state in ("PLAYING", "PAUSED", "BUFFERING"):
                     self.receiver_idle_since = None
+                if state in ("PLAYING", "BUFFERING"):
+                    power_action = "acquire"
+                elif state == "PAUSED":
+                    power_action = "paused"
             elif (
                 self._seen_active_playback
                 and self.expected_content_id is not None
@@ -149,14 +158,23 @@ class CastEventTracker:
                         "STALE-STATUS",
                         f"Ignored PLAYING from old content_id={content_id} (expecting {self.expected_content_id})",
                     )
-            elif state == "IDLE":
-                if idle_reason == "INTERRUPTED":
-                    return
+            elif state == "IDLE" and idle_reason != "INTERRUPTED":
                 if matches_expected_url and idle_reason in ("ERROR", "INVALID_COMMAND"):
                     self.last_error = f"Media player IDLE with reason={idle_reason}"
                     self.error_event.set()
-                elif matches_expected_url and self._seen_active_playback and idle_reason in ("FINISHED", "CANCELLED"):
-                    self.ended_event.set()
+                    power_action = "release"
+                elif matches_expected_url and self._seen_active_playback:
+                    if idle_reason in ("FINISHED", "CANCELLED"):
+                        self.ended_event.set()
+                    power_action = "release"
+
+        if self.sleep_inhibitor is not None and power_action is not None:
+            if power_action == "acquire":
+                self.sleep_inhibitor.acquire(reason=f"cast {state}")
+            elif power_action == "paused":
+                self.sleep_inhibitor.on_paused(reason="cast PAUSED")
+            elif power_action == "release":
+                self.sleep_inhibitor.release(reason=f"cast IDLE ({idle_reason or 'stopped'})")
 
     def new_connection_status(self, status: Any) -> None:
         conn = str(getattr(status, "status", status) or "")

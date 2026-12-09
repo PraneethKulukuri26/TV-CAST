@@ -200,6 +200,10 @@ class PlaybackSession:
         self.generated_temp_files: list[Path] = []
         self._op_lock = threading.RLock()
 
+    @property
+    def sleep_inhibitor(self) -> Any:
+        return getattr(self.tracker, "sleep_inhibitor", None)
+
     def build_media_info(self) -> dict[str, Any]:
         if self.burned_subs:
             return {}
@@ -266,6 +270,8 @@ class PlaybackSession:
         with self._op_lock:
             if self.cancel_token is not None and self.cancel_token.is_cancelled:
                 return False
+            if self.sleep_inhibitor is not None:
+                self.sleep_inhibitor.acquire(reason="load_video")
             old_session_id = self.tracker.current_session_id
             if self.remote_url:
                 video_url = self.remote_url

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import queue
 import shutil
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
+
+import segno
 
 from tvcast.config import (
     DEFAULT_HTTP_PORT,
@@ -42,6 +46,20 @@ from tvcast.media.probe import (
 from tvcast.models import CompatibilityReport, MediaInfo
 
 
+def build_qr_png_bytes(url: str, scale: int = 6) -> bytes:
+    """Render a QR code PNG byte buffer in pure Python using segno (zero Pillow)."""
+    qr = segno.make(url, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=scale, border=2, dark="#000000", light="#ffffff")
+    return buf.getvalue()
+
+
+def build_qr_photoimage(url: str, scale: int = 6) -> tk.PhotoImage:
+    """Build a Tk PhotoImage QR code directly from PNG bytes (Tk 8.6+)."""
+    b64 = base64.b64encode(build_qr_png_bytes(url, scale=scale)).decode("ascii")
+    return tk.PhotoImage(data=b64)
+
+
 class CastRemoteGUI:
     """Tkinter remote controller UI delegating background/Cast operations to CastController."""
 
@@ -63,6 +81,7 @@ class CastRemoteGUI:
         self._pending_delay_delta: float = 0.0
         self._closing = False
         self._current_duration: float | None = None
+        self._qr_window: tk.Toplevel | None = None
 
         # Tk variables
         self.source_var = tk.StringVar()
@@ -318,6 +337,7 @@ class CastRemoteGUI:
         )
         self.state_badge.pack(side="left", padx=(10, 0))
         ttk.Label(ctrl_hdr, textvariable=self.time_var, font=("Consolas", 10, "bold")).pack(side="right")
+        make_button(ctrl_hdr, "Phone Remote (QR)", self.open_phone_remote_qr).pack(side="right", padx=(0, 12))
 
         self.seek_scale = tk.Scale(
             ctrl_card,
@@ -509,6 +529,21 @@ class CastRemoteGUI:
                 self.sub_delay_var.set(f"{payload:+.1f}s")
             elif kind == "sub_revert":
                 self._sync_sub_combo_to(payload)
+            elif kind == "audio_sync":
+                self._sync_audio_combo_to(payload)
+            elif kind == "sub_sync":
+                self._sync_sub_combo_to(payload)
+            elif kind == "vol_sync":
+                vol, muted = payload
+                if vol is not None:
+                    self._suppress_volume_callbacks = True
+                    try:
+                        self.volume_var.set(round(float(vol) * 100.0))
+                    finally:
+                        self._suppress_volume_callbacks = False
+                if muted is not None:
+                    self.muted_var.set(bool(muted))
+                    self.mute_btn.configure(text=("Unmute" if muted else "Mute"))
             elif kind == "burned_subs_active":
                 self._suppress_track_callbacks = True
                 try:
@@ -1055,6 +1090,79 @@ class CastRemoteGUI:
         self.muted_var.set(new_muted)
         self.mute_btn.configure(text=("Unmute" if new_muted else "Mute"))
         self.ctrl.set_muted(new_muted)
+
+    def open_phone_remote_qr(self) -> None:
+        """Show a scannable QR popup linking the phone browser to /remote?token=..."""
+        raw_port = self.port_var.get().strip()
+        try:
+            requested_port = int(raw_port) if raw_port else DEFAULT_HTTP_PORT
+            if not (1024 <= requested_port <= 65535):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Invalid Port", "Enter a TCP port between 1024 and 65535 (e.g. 8765).")
+            return
+
+        try:
+            url = self.ctrl.get_remote_url(requested_port)
+            qr_img = build_qr_photoimage(url, scale=6)
+        except Exception as err:
+            self.ctrl.log.info(f"[Remote Error] {err}")
+            self.ctrl.log.debug("REMOTE-ERR", repr(err))
+            messagebox.showerror("Phone Remote Unavailable", f"Could not start Phone Remote:\n{err}")
+            return
+
+        self.ctrl.log.debug("REMOTE", f"Opened Phone Remote QR dialog ({url})")
+        self._append_log(f"Phone Remote ready: {url}")
+
+        if self._qr_window is not None and self._qr_window.winfo_exists():
+            self._qr_window.destroy()
+
+        win = tk.Toplevel(self.root)
+        win.title("Phone Remote (QR)")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        self._qr_window = win
+
+        body = tk.Frame(win, bg=CARD_BG, padx=18, pady=16, highlightbackground=BORDER, highlightthickness=1)
+        body.pack(padx=14, pady=14)
+
+        ttk.Label(body, text="Scan with your phone camera", style="CardTitle.TLabel").pack(pady=(0, 8))
+        ttk.Label(
+            body,
+            text="Connect your phone to the same Wi-Fi or Windows Hotspot.",
+            style="Muted.TLabel",
+        ).pack(pady=(0, 12))
+
+        qr_lbl = tk.Label(body, image=qr_img, bg="#ffffff", padx=6, pady=6)
+        qr_lbl.image = qr_img
+        qr_lbl.pack(pady=(0, 12))
+
+        url_var = tk.StringVar(value=url)
+        url_entry = tk.Entry(
+            body,
+            textvariable=url_var,
+            bg="#0f131c",
+            fg=FG,
+            relief="flat",
+            width=46,
+            font=("Consolas", 9),
+            readonlybackground="#0f131c",
+            state="readonly",
+        )
+        url_entry.pack(fill="x", ipady=5, pady=(0, 10))
+
+        btn_row = tk.Frame(body, bg=CARD_BG)
+        btn_row.pack(fill="x")
+
+        def copy_url() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            copy_btn.configure(text="Copied!")
+            self.ctrl.log.debug("REMOTE", "Copied Phone Remote URL to clipboard.")
+
+        copy_btn = make_button(btn_row, "Copy URL", copy_url, bg=ACCENT, fg="#ffffff")
+        copy_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        make_button(btn_row, "Close", win.destroy).pack(side="left", fill="x", expand=True)
 
     def on_close(self) -> None:
         self._closing = True

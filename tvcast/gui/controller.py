@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import queue
+import secrets
 import shutil
 import tempfile
 import threading
@@ -51,7 +52,9 @@ from tvcast.models import (
     SubtitleTrack,
 )
 from tvcast.network import check_windows_networking, get_local_ip_for_target
+from tvcast.power import SleepInhibitor
 from tvcast.server.http_server import MediaServer
+from tvcast.server.remote import build_remote_state_from_session
 
 
 @dataclass
@@ -89,6 +92,7 @@ class CastController:
         temp_dir: Path | None = None,
         state_file: Path | None = None,
         log_dir: Path | None = None,
+        sleep_inhibitor: SleepInhibitor | None = None,
     ) -> None:
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.log_file_path = create_session_log_file(prefix="tvcast_gui", base_dir=log_dir)
@@ -98,6 +102,7 @@ class CastController:
             print_to_stdout=False,
             log_file=self.log_file_path,
         )
+        self.sleep_inhibitor = sleep_inhibitor or SleepInhibitor(log=self.log)
         self.state_file = state_file or (Path.cwd() / ".cast_state.json")
 
         self._owns_temp_dir = temp_dir is None
@@ -131,6 +136,9 @@ class CastController:
         self._closing = False
         self._last_status_poll = 0.0
         self._last_known_pos = 0.0
+        self.remote_token: str = secrets.token_urlsafe(6)
+        self._remote_volume: float = 0.5
+        self._remote_muted: bool = False
 
         # Optimistic seek target lock prevents slider/time snapping back while TV loads the new position
         self._seek_lock = threading.Lock()
@@ -354,9 +362,11 @@ class CastController:
         *,
         disconnect_tv: bool = True,
         stop_playback: bool = True,
+        stop_server: bool | None = None,
         blocking: bool = False,
     ) -> None:
         """Cancel active tasks immediately and tear down Cast/server off the UI thread."""
+        should_stop_server = disconnect_tv if stop_server is None else stop_server
         self._cast_generation += 1
         if self._session_token is not None:
             self._session_token.cancel()
@@ -383,12 +393,14 @@ class CastController:
 
         cast_obj = self.active_cast
         tracker_obj = self.tracker
-        server_obj = self.media_server if disconnect_tv else None
+        server_obj = self.media_server if should_stop_server else None
 
         if disconnect_tv:
             self.active_cast = None
             self._active_device_key = None
-            self.media_server = None
+            if should_stop_server:
+                self.media_server = None
+            self.sleep_inhibitor.release(reason="stop_cast")
         self.tracker = None
         self.session = None
         self.sub_manager = None
@@ -398,7 +410,7 @@ class CastController:
             self._teardown_resources(
                 stop_playback=stop_playback,
                 disconnect_cast=disconnect_tv,
-                stop_server=disconnect_tv,
+                stop_server=should_stop_server,
                 cast_obj=cast_obj,
                 tracker=tracker_obj,
                 server_obj=server_obj,
@@ -432,11 +444,19 @@ class CastController:
             and self.active_cast.socket_client.is_alive()
         )
 
+        reuse_idle_server = (
+            not same_live_tv
+            and self.active_cast is None
+            and self.media_server is not None
+            and self.media_server.port == req.port
+        )
+
         # Cancel previous session prep/streaming, preserving live TV socket if same device
         # Skip async mc.stop() when switching videos on the same live TV so it cannot race play_media()
         self.stop_cast(
             disconnect_tv=not same_live_tv,
             stop_playback=not same_live_tv,
+            stop_server=(not same_live_tv and not reuse_idle_server),
             blocking=False,
         )
         if not info.is_remote:
@@ -447,13 +467,14 @@ class CastController:
         token = CancellationToken()
         self._session_token = token
         self.state = SessionState.PREPARING
+        self.sleep_inhibitor.acquire(reason="preparing playback")
         self.log.info(f"Preparing playback for {req.device.display_label} (port {req.port})...")
 
         def is_stale() -> bool:
             return self._closing or token.is_cancelled or gen != self._cast_generation
 
         def worker() -> None:
-            srv: MediaServer | None = self.media_server if same_live_tv else None
+            srv: MediaServer | None = self.media_server if (same_live_tv or reuse_idle_server) else None
             created_new_cast = False
             cast_obj = self.active_cast if same_live_tv else None
             try:
@@ -474,6 +495,7 @@ class CastController:
                             "and clear the manual 'or IP:' box if an old IP is still entered.",
                         ))
                         self.state = SessionState.ERROR
+                        self.sleep_inhibitor.release(reason="tv unreachable")
                         return
 
                 burned_subs = False
@@ -642,21 +664,24 @@ class CastController:
                 tv_ip = cast_obj.cast_info.host
                 laptop_ip = get_local_ip_for_target(tv_ip)
 
-                # Start HTTP MediaServer only when serving local media or subtitles
-                if not info.is_remote:
-                    if srv is None:
-                        srv = MediaServer(
-                            actual_served,
-                            req.port,
-                            self.log,
-                            subtitle_manager=sub_mgr,
-                            hls_root=(hls_mgr.hls_root if hls_mgr else None),
-                        )
-                        srv.start()
-                    else:
-                        srv.reset_request_stats()
-                        srv.set_subtitle_manager(sub_mgr)
-                        srv.set_hls_root(hls_mgr.hls_root if hls_mgr else None)
+                # Keep MediaServer running for playback media and Phone Remote endpoints
+                if srv is None:
+                    srv = MediaServer(
+                        None if info.is_remote else actual_served,
+                        req.port,
+                        self.log,
+                        subtitle_manager=(None if info.is_remote else sub_mgr),
+                        hls_root=(hls_mgr.hls_root if hls_mgr and not info.is_remote else None),
+                        remote_get_state=self.get_remote_state,
+                        remote_dispatch_command=self.dispatch_remote_command,
+                        remote_token=self.remote_token,
+                    )
+                    srv.start()
+                else:
+                    srv.reset_request_stats()
+                    srv.set_subtitle_manager(None if info.is_remote else sub_mgr)
+                    srv.set_hls_root(hls_mgr.hls_root if hls_mgr and not info.is_remote else None)
+                    if not info.is_remote:
                         srv.register_video_variant("default", actual_served)
 
                 self.active_cast = cast_obj
@@ -664,7 +689,7 @@ class CastController:
                 self.save_last_tv_ip(tv_ip)
                 self.media_server = srv
 
-                tracker = CastEventTracker(self.log)
+                tracker = CastEventTracker(self.log, sleep_inhibitor=self.sleep_inhibitor)
                 cast_obj.register_status_listener(tracker)
                 cast_obj.register_connection_listener(tracker)
                 cast_obj.register_launch_error_listener(tracker)
@@ -744,6 +769,14 @@ class CastController:
                 cast_status = getattr(cast_obj, "status", None)
                 vol = getattr(cast_status, "volume_level", None)
                 muted = getattr(cast_status, "volume_muted", None)
+                if vol is not None:
+                    self._remote_volume = float(vol)
+                if muted is not None:
+                    self._remote_muted = bool(muted)
+                self.log.debug(
+                    "REMOTE",
+                    f"Phone Remote URL: http://{laptop_ip}:{srv.port}/remote?token={srv.remote_token or self.remote_token}",
+                )
                 self.ui_queue.put(("cast_ready", (vol, muted)))
             except CancelledError:
                 self.log.debug("CAST", "Cancelled cast preparation.")
@@ -975,6 +1008,7 @@ class CastController:
         if cast_obj is None:
             return
         level = max(0.0, min(1.0, float(level_pct) / 100.0))
+        self._remote_volume = level
 
         def task() -> None:
             cast_obj.set_volume(level)
@@ -985,11 +1019,178 @@ class CastController:
         cast_obj = self.active_cast
         if cast_obj is None:
             return
+        self._remote_muted = bool(muted)
 
         def task() -> None:
             cast_obj.set_volume_muted(bool(muted))
 
         self._submit_cast_action("mute", task)
+
+    def ensure_remote_server(self, preferred_port: int = DEFAULT_HTTP_PORT) -> MediaServer:
+        """Return the running MediaServer (starting a remote-only one if needed)."""
+        if self.media_server is not None:
+            return self.media_server
+        self.log.debug("REMOTE", f"Starting standalone remote HTTP server on port {preferred_port}...")
+        srv = MediaServer(
+            None,
+            preferred_port,
+            self.log,
+            remote_get_state=self.get_remote_state,
+            remote_dispatch_command=self.dispatch_remote_command,
+            remote_token=self.remote_token,
+        )
+        srv.start()
+        self.media_server = srv
+        return srv
+
+    def get_remote_url(self, preferred_port: int = DEFAULT_HTTP_PORT, target_ip: str | None = None) -> str:
+        """Build the authenticated Phone Remote LAN URL, starting the HTTP server if idle."""
+        srv = self.ensure_remote_server(preferred_port)
+        hint_ip = target_ip
+        if not hint_ip and self.active_cast is not None:
+            hint_ip = getattr(getattr(self.active_cast, "cast_info", None), "host", None)
+        if not hint_ip and self.discovered_devices:
+            hint_ip = self.discovered_devices[0].host
+        if not hint_ip:
+            hint_ip = self.load_last_tv_ip() or None
+        lan_ip = get_local_ip_for_target(hint_ip)
+        token = srv.remote_token or self.remote_token
+        url = f"http://{lan_ip}:{srv.port}/remote?token={token}"
+        self.log.debug("REMOTE", f"Generated Phone Remote URL: {url} (hint_ip={hint_ip})")
+        return url
+
+    def get_remote_state(self) -> dict[str, Any]:
+        """Thread-safe JSON playback snapshot for the offline mobile web remote."""
+        payload, vol, muted = build_remote_state_from_session(
+            session=self.session,
+            media_info=self.media_info,
+            cast_obj=self.active_cast,
+            fallback_state=self.state.value,
+            pending_seek_target=self.get_pending_seek_target(),
+            last_known_pos=self._last_known_pos,
+            cached_volume=self._remote_volume,
+            cached_muted=self._remote_muted,
+        )
+        self._remote_volume = vol
+        self._remote_muted = muted
+        return payload
+
+    def dispatch_remote_command(self, action: str, payload: dict[str, Any]) -> None:
+        """Route mobile remote POST actions through serialized CastController methods."""
+        if action == "toggle":
+            self.log.debug("REMOTE", "Dispatching toggle play/pause from phone.")
+            self.toggle_play_pause()
+            return
+        if action == "seek":
+            if "delta" in payload and payload["delta"] is not None:
+                try:
+                    delta = float(payload["delta"])
+                except (TypeError, ValueError) as err:
+                    raise ValueError("invalid seek delta") from err
+                self.log.info(f"[Remote] Seek {delta:+.0f}s")
+                self.seek_relative(delta)
+                return
+            if "position" in payload and payload["position"] is not None:
+                try:
+                    pos = float(payload["position"])
+                except (TypeError, ValueError) as err:
+                    raise ValueError("invalid seek position") from err
+                self.log.info(f"[Remote] Seek -> {format_seconds(pos)}")
+                self.seek_to(pos)
+                return
+            raise ValueError("seek requires delta or position")
+        if action == "volume":
+            if "level" not in payload or payload["level"] is None:
+                raise ValueError("volume requires level")
+            try:
+                level = max(0.0, min(1.0, float(payload["level"])))
+            except (TypeError, ValueError) as err:
+                raise ValueError("invalid volume level") from err
+            self._remote_volume = level
+            self.log.debug("REMOTE", f"Volume -> {round(level * 100)}%")
+            self.set_volume(level * 100.0)
+            self.ui_queue.put(("vol_sync", (level, None)))
+            return
+        if action == "mute":
+            cast_obj = self.active_cast
+            cur_muted = getattr(getattr(cast_obj, "status", None), "volume_muted", None)
+            new_muted = not (bool(cur_muted) if cur_muted is not None else self._remote_muted)
+            self._remote_muted = new_muted
+            self.log.info(f"[Remote] {'Muted' if new_muted else 'Unmuted'} TV.")
+            self.set_muted(new_muted)
+            self.ui_queue.put(("vol_sync", (None, new_muted)))
+            return
+        if action == "audio":
+            sess = self.session
+            info = self.media_info
+            if sess is None or info is None or self.source_is_remote:
+                self.log.debug("REMOTE", "Ignored audio switch (no active local session).")
+                return
+            if "track_id" not in payload or payload["track_id"] is None:
+                raise ValueError("audio requires track_id")
+            try:
+                track_ord = int(payload["track_id"])
+            except (TypeError, ValueError) as err:
+                raise ValueError("invalid audio track_id") from err
+            target = next((a for a in info.audio_tracks if a.audio_ordinal == track_ord), None)
+            if target is None:
+                raise ValueError(f"audio track {track_ord} not found")
+            transcode_aac = sess.audio_transcode_prefs.get(target.audio_ordinal)
+            if transcode_aac is None:
+                transcode_aac = target.codec.lower() not in SAFE_AUDIO_CODECS
+            self.log.info(f"[Remote] Switching audio -> {target.label}")
+            self.log.debug("REMOTE", f"Audio switch ordinal={target.audio_ordinal} transcode_aac={transcode_aac}")
+            self.select_audio(target, bool(transcode_aac))
+            self.ui_queue.put(("audio_sync", target))
+            return
+        if action == "subtitle":
+            sess = self.session
+            info = self.media_info
+            if sess is None or info is None or self.source_is_remote:
+                self.log.debug("REMOTE", "Ignored subtitle switch (no active local session).")
+                return
+            raw_id = payload.get("track_id")
+            if raw_id is None:
+                self.log.info("[Remote] Subtitles -> Off")
+                self.select_subtitle(None)
+                self.ui_queue.put(("sub_sync", None))
+                return
+            try:
+                track_id = int(raw_id)
+            except (TypeError, ValueError) as err:
+                raise ValueError("invalid subtitle track_id") from err
+            target = next((s for s in info.subtitle_tracks if s.track_id == track_id), None)
+            if target is None:
+                raise ValueError(f"subtitle track {track_id} not found")
+            self.log.info(f"[Remote] Subtitles -> {target.label}")
+            self.select_subtitle(target)
+            self.ui_queue.put(("sub_sync", target.track_id))
+            return
+        if action == "subtitle-delay":
+            sess = self.session
+            sub_mgr = self.sub_manager
+            if sess is None or sub_mgr is None:
+                self.log.debug("REMOTE", "Ignored subtitle-delay (no active subtitle manager).")
+                return
+            if payload.get("reset"):
+                delta = -sub_mgr.get_delay()
+            elif "delta" in payload and payload["delta"] is not None:
+                try:
+                    delta = float(payload["delta"])
+                except (TypeError, ValueError) as err:
+                    raise ValueError("invalid subtitle delay delta") from err
+            else:
+                raise ValueError("subtitle-delay requires delta or reset")
+            if abs(delta) >= 1e-6:
+                self.log.info(f"[Remote] Subtitle delay shift {delta:+.1f}s")
+                self.shift_sub_delay(delta)
+            return
+        if action == "stop":
+            self.log.info("[Remote] Stopping playback (requested from phone).")
+            self.stop_cast(disconnect_tv=True, blocking=False)
+            self.ui_queue.put(("session_ended", None))
+            return
+        raise ValueError(f"unknown action: {action}")
 
     def _emit_cast_failure(self, msg: str, err: BaseException | None = None) -> None:
         """Log a cast failure, tear down the broken session, and notify the UI."""
@@ -1128,6 +1329,7 @@ class CastController:
         if self._inspect_token is not None:
             self._inspect_token.cancel()
         self.stop_cast(disconnect_tv=True, blocking=True)
+        self.sleep_inhibitor.close()
         self._cast_actor.shutdown(wait=True)
         if self.browser is not None:
             try:

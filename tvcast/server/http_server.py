@@ -8,12 +8,14 @@ import re
 import socket
 import sys
 import threading
+from typing import Any, Callable
 
 from flask import Flask, Response, request
 from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 
 from tvcast.logging_utils import VerboseLogger, get_content_type
 from tvcast.media.subtitles import SubtitleManager
+from tvcast.server.remote import create_remote_blueprint
 
 
 def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -94,21 +96,28 @@ class MediaServer:
 
     def __init__(
         self,
-        file_path: Path,
+        file_path: Path | None,
         port: int,
         log: VerboseLogger,
         subtitle_manager: SubtitleManager | None = None,
         hls_root: Path | None = None,
         bind_socket: bool = True,
+        remote_get_state: Callable[[], dict[str, Any]] | None = None,
+        remote_dispatch_command: Callable[[str, dict[str, Any]], None] | None = None,
+        remote_token: str | None = None,
     ) -> None:
         self.file_path = file_path
         self.log = log
         self.subtitle_manager = subtitle_manager
         self.hls_root = hls_root
-        self.content_type = get_content_type(file_path)
+        self.content_type = get_content_type(file_path) if file_path is not None else "application/octet-stream"
 
         self._variants_lock = threading.Lock()
-        self._video_variants: dict[str, Path] = {"default": file_path}
+        self._video_variants: dict[str, Path] = {"default": file_path} if file_path is not None else {}
+
+        self._remote_get_state = remote_get_state
+        self._remote_dispatch_command = remote_dispatch_command
+        self.remote_token: str | None = remote_token
 
         self.first_request_event = threading.Event()
         self.request_count = 0
@@ -158,7 +167,7 @@ class MediaServer:
             self.file_path = path
             self.content_type = get_content_type(path)
 
-    def _resolve_video_path(self, audio_key: str | None) -> tuple[Path, str]:
+    def _resolve_video_path(self, audio_key: str | None) -> tuple[Path | None, str]:
         with self._variants_lock:
             if audio_key and audio_key in self._video_variants:
                 p = self._video_variants[audio_key]
@@ -169,11 +178,21 @@ class MediaServer:
         app = Flask(__name__)
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
+        if self._remote_get_state is not None and self._remote_dispatch_command is not None:
+            bp, tok = create_remote_blueprint(
+                self._remote_get_state,
+                self._remote_dispatch_command,
+                token=self.remote_token,
+                log=self.log,
+            )
+            self.remote_token = tok
+            app.register_blueprint(bp)
+
         @app.after_request
         def add_cors_headers(resp: Response) -> Response:
             resp.headers["Access-Control-Allow-Origin"] = "*"
-            resp.headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
-            resp.headers["Access-Control-Allow-Headers"] = "Range, Content-Type, Origin, Accept"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, HEAD, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Range, Content-Type, Origin, Accept, X-Remote-Token"
             resp.headers["Access-Control-Expose-Headers"] = "Content-Range, Content-Length, Accept-Ranges"
             resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
             resp.headers["Pragma"] = "no-cache"
@@ -190,7 +209,7 @@ class MediaServer:
                 self._record_request(client_ip, "OPTIONS", "/video", range_hdr, 204)
                 return Response(status=204)
 
-            if not target_path.exists():
+            if target_path is None or not target_path.exists():
                 self._record_request(client_ip, request.method, "/video", range_hdr, 404)
                 return Response("File not found", status=404)
 

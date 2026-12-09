@@ -16,7 +16,7 @@ The codebase is organized as a layered package (`tvcast/`) with backwards-compat
 - `tvcast/config.py`, `models.py`, `logging_utils.py`, `concurrency.py`: Domain models, cooperative `CancellationToken` + `ProcessRegistry`, and `SingleWriterExecutor` serialized Cast command queue.
 - `tvcast/network.py`: Windows network profile / firewall checks and active LAN IP detection.
 - `tvcast/media/`: `ffprobe` inspection (`probe.py`), hardware-accelerated FFmpeg transcode/burn-in (`ffmpeg.py`), WebVTT cleaning/delay (`subtitles.py`), cancel-and-replace single-audio builder (`audio.py`), and optional HLS streaming (`hls.py`).
-- `tvcast/server/http_server.py`: Threaded HTTP/1.1 keep-alive Flask media server supporting Byte-Range (`206`), CORS, `/sub/*.vtt`, and `/hls/*`.
+- `tvcast/server/http_server.py`: Threaded HTTP/1.1 keep-alive Flask media server supporting Byte-Range (`206`), CORS, `/sub/*.vtt`, `/hls/*`, and optional `/remote` mobile control endpoints (`remote.py`).
 - `tvcast/cast/`: Cast mDNS discovery & host-based device factory (`discovery.py`), thread-safe `CastEventTracker` (`tracker.py`), and `PlaybackSession` (`session.py`).
 - `tvcast/cli/` & `tvcast/gui/`: Terminal controls / self-test suite and Tkinter desktop remote controller (`CastController` + `CastRemoteGUI`).
 
@@ -45,7 +45,7 @@ pip install -r requirements.txt
 ```powershell
 .\.venv\Scripts\python.exe cast_gui.py
 ```
-Load a local video file or paste a video URL to inspect its video format, audio language count/tracks, and subtitles, then cast and control playback (Play/Pause, `-30s`/`-5s`/`+5s`/`+30s`, seek bar, audio switching, live subtitle switching, subtitle delay, volume) without playing video locally. Includes Container (`auto`/`mp4`/`mkv`), Stream Mode (`file`/`hls`), Quality (`Balanced (4M)` / `Hotspot (2.5M)` / `High (6M)`), and Fast Start pass-through controls. Session diagnostics are automatically written to `logs/tvcast_gui_*.log`.
+Load a local video file or paste a video URL to inspect its video format, audio language count/tracks, and subtitles, then cast and control playback (Play/Pause, `-30s`/`-5s`/`+5s`/`+30s`, seek bar, audio switching, live subtitle switching, subtitle delay, volume) without playing video locally. Click **Phone Remote (QR)** to scan a QR code and control playback from your phone offline over the same Wi-Fi or Windows Hotspot. Includes Container (`auto`/`mp4`/`mkv`), Stream Mode (`file`/`hls`), Quality (`Balanced (4M)` / `Hotspot (2.5M)` / `High (6M)`), and Fast Start pass-through controls. Session diagnostics are automatically written to `logs/tvcast_gui_*.log`.
 
 ### Option B: CLI
 ```powershell
@@ -91,3 +91,4 @@ While playing (status bar shows position, duration, active audio, and active sub
   New-NetFirewallRule -DisplayName "Laptop-to-TV Cast (HTTP 8765)" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private,Public
   ```
 - **Hotspots**: Phone hotspots sometimes enable AP/client isolation (devices cannot talk to each other). If your TV isn't discovered on a phone hotspot, try home Wi-Fi or Windows Mobile Hotspot, or pass `--tv-ip`.
+- **Windows Power & Sleep**: While preparing, buffering, or playing media, `tvcast` holds Windows `ES_SYSTEM_REQUIRED` (via a dedicated daemon thread) to prevent idle sleep while still letting your laptop screen dim/turn off. It automatically releases 10 minutes after pausing or immediately on Stop/Idle/Exit. Note: `ES_SYSTEM_REQUIRED` prevents *idle* sleep, but closing the laptop lid will still trigger sleep if Windows Power Options set *"When I close the lid"* to **Sleep**.

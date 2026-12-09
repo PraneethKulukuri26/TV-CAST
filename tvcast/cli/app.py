@@ -18,7 +18,8 @@ from tvcast.cast.session import (
     offer_text_sub_burn_cli,
 )
 from tvcast.cast.tracker import CastEventTracker
-from tvcast.config import DEFAULT_HTTP_PORT, SAFE_PIX_FMTS, SAFE_VIDEO_CODECS
+from tvcast.concurrency import SingleWriterExecutor
+from tvcast.config import DEFAULT_HTTP_PORT, SAFE_AUDIO_CODECS, SAFE_PIX_FMTS, SAFE_VIDEO_CODECS
 from tvcast.logging_utils import (
     VerboseLogger,
     create_session_log_file,
@@ -42,7 +43,9 @@ from tvcast.media.probe import (
 from tvcast.media.subtitles import SubtitleManager
 from tvcast.models import AudioTrack, MediaInfo, SubtitleTrack
 from tvcast.network import check_windows_networking, get_local_ip_for_target
+from tvcast.power import SleepInhibitor
 from tvcast.server.http_server import MediaServer
+from tvcast.server.remote import build_remote_state_from_session
 from tvcast.cli.controls import run_playback_controls
 from tvcast.cli.selftest import run_selftest
 
@@ -290,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     audio_manager: AudioManager | None = None
     hls_manager: HlsStreamManager | None = None
     session: PlaybackSession | None = None
+    cli_remote_actor: SingleWriterExecutor | None = None
     preferred_paths: tuple[Path, ...] = ()
     min_free = 4 * 1024**3
     if args.video:
@@ -306,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         min_free_bytes=min_free,
     )
     extra_temp_files: list[Path] = []
+    sleep_inhibitor = SleepInhibitor(log=log)
 
     try:
         if args.selftest:
@@ -323,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.list_tracks:
             check_windows_networking(args.port, log)
+            sleep_inhibitor.acquire(reason="cli media prep")
 
         info, served_path, chosen_audio, chosen_sub, burned_subs, video_transcoded = prepare_media_file(
             video_path, args, temp_dir, log
@@ -428,12 +434,113 @@ def main(argv: list[str] | None = None) -> int:
         if sub_thread is not None and chosen_sub is not None and sub_thread.is_alive():
             sub_thread.join(timeout=15.0)
 
+        cli_remote_actor = SingleWriterExecutor(name="cli-remote-actor")
+        remote_ctx: dict[str, Any] = {"session": None, "cast": None, "vol": 0.5, "muted": False}
+
+        def cli_get_remote_state() -> dict[str, Any]:
+            payload, vol, muted = build_remote_state_from_session(
+                session=remote_ctx["session"],
+                media_info=info,
+                cast_obj=remote_ctx["cast"],
+                fallback_state="IDLE",
+                cached_volume=remote_ctx["vol"],
+                cached_muted=remote_ctx["muted"],
+            )
+            remote_ctx["vol"] = vol
+            remote_ctx["muted"] = muted
+            return payload
+
+        def cli_dispatch_remote_command(action: str, payload: dict[str, Any]) -> None:
+            sess: PlaybackSession | None = remote_ctx["session"]
+            cast_obj = remote_ctx["cast"]
+            if action == "stop":
+                log.info("[Remote] Stopping playback (requested from phone).")
+                if sess is not None:
+                    sess.tracker.ended_event.set()
+                return
+            if sess is None or cast_obj is None:
+                log.debug("REMOTE", f"Ignored {action} (session not active yet).")
+                return
+            if action == "toggle":
+                log.debug("REMOTE", "CLI toggle play/pause from phone.")
+                def do_toggle() -> None:
+                    _, _, st = sess.get_position_duration_state()
+                    if st in ("PLAYING", "BUFFERING"):
+                        log.info("[Remote] Pausing playback.")
+                        sess.mc.pause()
+                    else:
+                        log.info("[Remote] Resuming playback.")
+                        sess.mc.play()
+                    sess.mc.update_status()
+                cli_remote_actor.submit(do_toggle)
+            elif action == "seek":
+                if "delta" in payload and payload["delta"] is not None:
+                    delta = float(payload["delta"])
+                    log.info(f"[Remote] Seek {delta:+.0f}s")
+                    cli_remote_actor.submit(lambda: sess.seek_to_position(sess.get_position_duration_state()[0] + delta))
+                elif "position" in payload and payload["position"] is not None:
+                    pos = float(payload["position"])
+                    log.info(f"[Remote] Seek -> {format_seconds(pos)}")
+                    cli_remote_actor.submit(lambda: sess.seek_to_position(pos))
+                else:
+                    raise ValueError("seek requires delta or position")
+            elif action == "volume":
+                if "level" not in payload or payload["level"] is None:
+                    raise ValueError("volume requires level")
+                level = max(0.0, min(1.0, float(payload["level"])))
+                remote_ctx["vol"] = level
+                log.debug("REMOTE", f"CLI volume -> {round(level * 100)}%")
+                cli_remote_actor.submit(lambda: cast_obj.set_volume(level))
+            elif action == "mute":
+                cur = getattr(getattr(cast_obj, "status", None), "volume_muted", None)
+                new_muted = not (bool(cur) if cur is not None else bool(remote_ctx["muted"]))
+                remote_ctx["muted"] = new_muted
+                log.info(f"[Remote] {'Muted' if new_muted else 'Unmuted'} TV.")
+                cli_remote_actor.submit(lambda: cast_obj.set_volume_muted(new_muted))
+            elif action == "audio":
+                if "track_id" not in payload or payload["track_id"] is None:
+                    raise ValueError("audio requires track_id")
+                track_ord = int(payload["track_id"])
+                target = next((a for a in info.audio_tracks if a.audio_ordinal == track_ord), None)
+                if target is None:
+                    raise ValueError(f"audio track {track_ord} not found")
+                if target.audio_ordinal not in sess.audio_transcode_prefs:
+                    sess.audio_transcode_prefs[target.audio_ordinal] = target.codec.lower() not in SAFE_AUDIO_CODECS
+                log.info(f"[Remote] Switching audio -> {target.label}")
+                cli_remote_actor.submit(lambda: sess.request_audio_switch(target))
+            elif action == "subtitle":
+                raw_id = payload.get("track_id")
+                if raw_id is None:
+                    log.info("[Remote] Subtitles -> Off")
+                    cli_remote_actor.submit(lambda: sess.activate_subtitle(None))
+                else:
+                    track_id = int(raw_id)
+                    target = next((s for s in info.subtitle_tracks if s.track_id == track_id), None)
+                    if target is None:
+                        raise ValueError(f"subtitle track {track_id} not found")
+                    log.info(f"[Remote] Subtitles -> {target.label}")
+                    cli_remote_actor.submit(lambda: sess.activate_subtitle(target))
+            elif action == "subtitle-delay":
+                if payload.get("reset"):
+                    delta = -sess.sub_manager.get_delay()
+                elif "delta" in payload and payload["delta"] is not None:
+                    delta = float(payload["delta"])
+                else:
+                    raise ValueError("subtitle-delay requires delta or reset")
+                if abs(delta) >= 1e-6:
+                    log.info(f"[Remote] Subtitle delay shift {delta:+.1f}s")
+                    cli_remote_actor.submit(lambda: sess.apply_subtitle_delay(delta))
+            else:
+                raise ValueError(f"unknown action: {action}")
+
         media_server = MediaServer(
             served_path,
             args.port,
             log,
             subtitle_manager=sub_manager,
             hls_root=(hls_manager.hls_root if hls_manager else None),
+            remote_get_state=cli_get_remote_state,
+            remote_dispatch_command=cli_dispatch_remote_command,
         )
         media_server.start()
         print(f"\nHTTP media server started on 0.0.0.0:{media_server.port}")
@@ -458,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(cast, "socket_client", None) is not None:
             cast.socket_client.tries = None
 
-        tracker = CastEventTracker(log)
+        tracker = CastEventTracker(log, sleep_inhibitor=sleep_inhibitor)
         cast.register_status_listener(tracker)
         cast.register_connection_listener(tracker)
         cast.register_launch_error_listener(tracker)
@@ -486,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
             temp_dir=temp_dir,
         )
         session.audio_transcode_prefs.update(transcode_prefs)
+        remote_ctx["cast"] = cast
+        remote_ctx["session"] = session
 
         print("Sending play command to TV...")
         started = session.load_video(
@@ -512,7 +621,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("Re-run and choose transcoding (-c:v libx264 -c:a aac) to fix format compatibility.")
             return 1
 
+        remote_url = f"http://{laptop_ip}:{media_server.port}/remote?token={media_server.remote_token}"
+        log.debug("REMOTE", f"Phone Remote URL: {remote_url}")
         print("\nPlayback started on TV!")
+        print(f"Phone Remote URL: {remote_url}")
         run_playback_controls(session, log)
 
         if tracker.error_event.is_set():
@@ -527,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         print("Cleaning up...")
+        sleep_inhibitor.close()
         if hls_manager is not None:
             try:
                 hls_manager.stop(purge_files=True)
@@ -551,6 +664,11 @@ def main(argv: list[str] | None = None) -> int:
         if browser is not None:
             try:
                 browser.stop_discovery()
+            except Exception:
+                pass
+        if cli_remote_actor is not None:
+            try:
+                cli_remote_actor.shutdown(wait=True)
             except Exception:
                 pass
         if media_server is not None:
