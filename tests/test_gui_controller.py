@@ -18,6 +18,7 @@ class FakeSocketClient:
     def __init__(self) -> None:
         self.is_connected = True
         self._alive = True
+        self.tries: int | None = 2
 
     def is_alive(self) -> bool:
         return self._alive
@@ -501,6 +502,90 @@ class GuiControllerTests(unittest.TestCase):
             req_remote = CastRemoteGUI._prompt_pre_cast_options(stub, remote_mp4, None, None)
             self.assertIsNotNone(req_remote)
             self.assertEqual(req_remote.stream_mode, selected_mode)
+
+    def test_create_chromecast_uses_host_service_without_browser_zeroconf(self) -> None:
+        from pychromecast.const import CAST_TYPE_CHROMECAST, SERVICE_TYPE_HOST, SERVICE_TYPE_MDNS
+        from pychromecast.models import CastInfo, ServiceInfo
+        from pychromecast.socket_client import get_host_from_service
+        from tvcast.cast.discovery import create_chromecast
+
+        mdns_info = CastInfo(
+            services=[ServiceInfo(SERVICE_TYPE_MDNS, "Smart-TV._googlecast._tcp.local.")],
+            uuid="u-1",
+            model_name="Smart TV",
+            friendly_name="Smart TV",
+            host="192.168.29.55",
+            port=8009,
+            cast_type=CAST_TYPE_CHROMECAST,
+            manufacturer="TCL",
+        )
+        dev = CastDeviceInfo(
+            friendly_name="Smart TV",
+            model_name="Smart TV",
+            host="192.168.29.55",
+            port=8009,
+            uuid="u-1",
+            cast_info=mdns_info,
+        )
+        closed_zc = SimpleNamespace(
+            get_service_info=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Zeroconf closed"))
+        )
+        browser = SimpleNamespace(zc=closed_zc)
+
+        with patch("tvcast.cast.discovery.probe_tv_port", return_value=True):
+            cc = create_chromecast(dev, browser=browser)
+
+        try:
+            self.assertIsNone(cc.socket_client.zconf)
+            self.assertEqual(len(cc.socket_client.services), 1)
+            svc = cc.socket_client.services[0]
+            self.assertEqual(svc.type, SERVICE_TYPE_HOST)
+            host, port, _ = get_host_from_service(svc, closed_zc)
+            self.assertEqual((host, port), ("192.168.29.55", 8009))
+        finally:
+            for sock in getattr(cc.socket_client, "socketpair", ()):
+                sock.close()
+
+    def test_start_cast_clears_reconnect_retry_limit_after_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid = root / "movie.mp4"
+            vid.write_bytes(b"00001111")
+            ctrl = CastController(temp_dir=root / "t", state_file=root / "s.json", log_dir=root)
+            try:
+                a1 = AudioTrack(1, 1, 0, "aac", "eng", None, 2, True, False)
+                ctrl.media_info = MediaInfo(
+                    path=vid,
+                    container_ext="mp4",
+                    format_name="mov,mp4",
+                    duration=60.0,
+                    start_time=0.0,
+                    video_codec="h264",
+                    video_profile="High",
+                    pix_fmt="yuv420p",
+                    width=1280,
+                    height=720,
+                    audio_codec="aac",
+                    audio_channels=2,
+                    audio_tracks=[a1],
+                )
+                fake_cast = FakeCast("192.168.1.50")
+                dev = CastDeviceInfo("TV", "Google TV", "192.168.1.50", 8009)
+                req = CastStartRequest(device=dev, port=18766, audio=a1, subtitle=None)
+
+                with patch("tvcast.gui.controller.probe_tv_port", return_value=True), patch(
+                    "tvcast.gui.controller.create_chromecast", return_value=fake_cast
+                ), patch(
+                    "tvcast.gui.controller.get_local_ip_for_target", return_value="127.0.0.1"
+                ):
+                    ctrl.start_cast(req)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and ctrl.state != SessionState.PLAYING:
+                        time.sleep(0.05)
+                    self.assertEqual(ctrl.state, SessionState.PLAYING)
+                    self.assertIsNone(fake_cast.socket_client.tries)
+            finally:
+                ctrl.close()
 
 
 if __name__ == "__main__":

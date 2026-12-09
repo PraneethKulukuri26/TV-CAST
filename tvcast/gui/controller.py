@@ -626,6 +626,9 @@ class CastController:
                             f"Could not connect to TV at {req.device.host}:{cast_port}. "
                             "Verify the TV is powered on and on the same network."
                         )
+                    # Allow SocketClient to keep retrying across the 15s grace window after initial connect
+                    if getattr(cast_obj, "socket_client", None) is not None:
+                        cast_obj.socket_client.tries = None
                     self.log.debug("CAST", f"Connected to {req.device.host}:{cast_port}")
 
                 if is_stale():

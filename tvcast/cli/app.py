@@ -455,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Check that the TV is powered on, on the same network, and that the IP address is correct."
             )
             return 1
+        if getattr(cast, "socket_client", None) is not None:
+            cast.socket_client.tries = None
 
         tracker = CastEventTracker(log)
         cast.register_status_listener(tracker)

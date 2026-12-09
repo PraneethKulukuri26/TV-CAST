@@ -6,6 +6,8 @@ import socket
 from typing import Any
 
 import pychromecast
+from pychromecast.const import SERVICE_TYPE_HOST
+from pychromecast.models import CastInfo, ServiceInfo
 
 from tvcast.logging_utils import VerboseLogger
 from tvcast.models import CastDeviceInfo
@@ -64,17 +66,23 @@ def create_chromecast(device: CastDeviceInfo, browser: Any = None) -> pychromeca
         raise ConnectionError(
             f"Could not reach TV at {device.host}:{cast_port} (timed out/refused)."
         )
-    if device.cast_info is not None:
-        zconf = getattr(browser, "zc", None) if browser is not None else None
-        return pychromecast.get_chromecast_from_cast_info(
-            device.cast_info,
-            zconf,
-            tries=2,
-            retry_wait=1,
-            timeout=4,
-        )
-    return pychromecast.get_chromecast_from_host(
-        (device.host, device.port or 8009, device.uuid, device.model_name, device.friendly_name),
+    # Bind SocketClient to resolved host/port (SERVICE_TYPE_HOST) with zconf=None rather than
+    # browser.zc: later "Discover TVs" calls close old_browser.zc, which would raise
+    # zeroconf.NotRunningException on reconnect and spin SocketClient in a 1ms LOST loop.
+    cast_type = getattr(device.cast_info, "cast_type", None) if device.cast_info is not None else None
+    manufacturer = getattr(device.cast_info, "manufacturer", None) if device.cast_info is not None else None
+    host_info = CastInfo(
+        [ServiceInfo(SERVICE_TYPE_HOST, (device.host, cast_port))],
+        device.uuid,
+        device.model_name,
+        device.friendly_name,
+        device.host,
+        cast_port,
+        cast_type,
+        manufacturer,
+    )
+    return pychromecast.Chromecast(
+        cast_info=host_info,
         tries=2,
         retry_wait=1,
         timeout=4,
