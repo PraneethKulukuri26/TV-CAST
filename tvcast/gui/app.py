@@ -814,6 +814,7 @@ class CastRemoteGUI:
 
         video_transcode_mode = "as_is"
         transcode_initial_audio = False
+        stream_mode = self.stream_mode_var.get() or "file"
         report = assess_compatibility(info, chosen_audio)
         if not info.is_remote and not burn_image_sub and not report.is_safe and ffmpeg_bin:
             video_is_safe = bool(
@@ -822,7 +823,6 @@ class CastRemoteGUI:
                 and (not info.pix_fmt or info.pix_fmt.lower() in SAFE_PIX_FMTS)
             )
             multi_audio = len(info.audio_tracks) > 1
-            stream_mode = self.stream_mode_var.get() or "file"
             if not multi_audio:
                 if report.container_only_issue:
                     if messagebox.askyesno(

@@ -443,6 +443,65 @@ class GuiControllerTests(unittest.TestCase):
             finally:
                 ctrl.close()
 
+    def test_prompt_pre_cast_options_safe_media_and_remote_sets_stream_mode(self) -> None:
+        from tvcast.gui.app import CastRemoteGUI
+
+        dev = CastDeviceInfo("Smart TV", "Smart TV", "192.168.29.55", 8009)
+        audio = AudioTrack(1, 1, 0, "aac", None, None, 2, False, False)
+        safe_mkv = MediaInfo(
+            path=Path("Godzilla.mkv"),
+            container_ext="mkv",
+            format_name="matroska,webm",
+            duration=7819.87,
+            start_time=0.0,
+            video_codec="h264",
+            video_profile="Main",
+            pix_fmt="yuv420p",
+            width=1920,
+            height=1080,
+            audio_codec="aac",
+            audio_channels=2,
+            audio_tracks=[audio],
+        )
+        remote_mp4 = MediaInfo(
+            path=Path("remote.mp4"),
+            container_ext="mp4",
+            format_name="mov,mp4",
+            duration=120.0,
+            start_time=0.0,
+            video_codec="h264",
+            video_profile="High",
+            pix_fmt="yuv420p",
+            width=1920,
+            height=1080,
+            audio_codec="aac",
+            audio_channels=2,
+            audio_tracks=[],
+            is_remote=True,
+            source_url="https://example.com/video.mp4",
+        )
+
+        for selected_mode in ("file", "hls"):
+            stub = SimpleNamespace(
+                manual_ip_var=SimpleNamespace(get=lambda: ""),
+                port_var=SimpleNamespace(get=lambda: "8765"),
+                tv_combo=SimpleNamespace(current=lambda: 0),
+                ctrl=SimpleNamespace(discovered_devices=[dev], log=None),
+                stream_mode_var=SimpleNamespace(get=lambda m=selected_mode: m),
+                container_var=SimpleNamespace(get=lambda: "auto"),
+                direct_stream_var=SimpleNamespace(get=lambda: False),
+                quality_var=SimpleNamespace(get=lambda: "Balanced (4M)"),
+            )
+
+            req_mkv = CastRemoteGUI._prompt_pre_cast_options(stub, safe_mkv, audio, None)
+            self.assertIsNotNone(req_mkv)
+            self.assertEqual(req_mkv.stream_mode, selected_mode)
+            self.assertEqual(req_mkv.video_transcode_mode, "as_is")
+
+            req_remote = CastRemoteGUI._prompt_pre_cast_options(stub, remote_mp4, None, None)
+            self.assertIsNotNone(req_remote)
+            self.assertEqual(req_remote.stream_mode, selected_mode)
+
 
 if __name__ == "__main__":
     unittest.main()
