@@ -66,8 +66,8 @@ class CastRemoteGUI:
     def __init__(self, root: tk.Tk, controller: CastController | None = None) -> None:
         self.root = root
         self.root.title("Laptop-to-TV Cast Controller")
-        self.root.geometry("940x830")
-        self.root.minsize(800, 740)
+        self.root.geometry("1040x845")
+        self.root.minsize(920, 740)
         self.root.configure(bg=BG)
 
         self.ctrl = controller or CastController()
@@ -126,12 +126,12 @@ class CastRemoteGUI:
         self.discover_tvs()
 
     def _build_ui(self) -> None:
-        outer = tk.Frame(self.root, bg=BG, padx=14, pady=12)
+        outer = tk.Frame(self.root, bg=BG, padx=14, pady=8)
         outer.pack(fill="both", expand=True)
 
         # Title row
         top_row = tk.Frame(outer, bg=BG)
-        top_row.pack(fill="x", pady=(0, 8))
+        top_row.pack(fill="x", pady=(0, 6))
         ttk.Label(top_row, text="Laptop-to-TV Cast Controller", style="Header.TLabel").pack(side="left")
         ttk.Label(
             top_row,
@@ -142,8 +142,8 @@ class CastRemoteGUI:
         ).pack(side="left", padx=(10, 0), pady=(3, 0))
 
         # 1. Video Source Card
-        src_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
-        src_card.pack(fill="x", pady=(0, 8))
+        src_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+        src_card.pack(fill="x", pady=(0, 6))
         ttk.Label(src_card, text="1. Video File or URL", style="CardTitle.TLabel").pack(anchor="w")
 
         src_row = tk.Frame(src_card, bg=CARD_BG)
@@ -187,8 +187,8 @@ class CastRemoteGUI:
         self.compat_label.pack(fill="x")
 
         # 2. TV Device & Cast Card
-        tv_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
-        tv_card.pack(fill="x", pady=(0, 8))
+        tv_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+        tv_card.pack(fill="x", pady=(0, 6))
         ttk.Label(tv_card, text="2. Target TV (Chromecast / Google TV)", style="CardTitle.TLabel").pack(anchor="w")
 
         tv_row = tk.Frame(tv_card, bg=CARD_BG)
@@ -273,8 +273,8 @@ class CastRemoteGUI:
         ).pack(side="left")
 
         # 3. Audio Languages & Subtitles Card
-        trk_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
-        trk_card.pack(fill="x", pady=(0, 8))
+        trk_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+        trk_card.pack(fill="x", pady=(0, 6))
         ttk.Label(trk_card, text="3. Detected Audio Languages & Subtitles", style="CardTitle.TLabel").pack(anchor="w")
 
         grid = tk.Frame(trk_card, bg=CARD_BG)
@@ -320,8 +320,8 @@ class CastRemoteGUI:
         ttk.Label(prog_row, textvariable=self.remux_status_var, style="Muted.TLabel", width=36).pack(side="right")
 
         # 4. Playback Remote Controls Card
-        ctrl_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
-        ctrl_card.pack(fill="x", pady=(0, 8))
+        ctrl_card = tk.Frame(outer, bg=CARD_BG, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+        ctrl_card.pack(fill="x", pady=(0, 6))
 
         ctrl_hdr = tk.Frame(ctrl_card, bg=CARD_BG)
         ctrl_hdr.pack(fill="x")
@@ -422,7 +422,7 @@ class CastRemoteGUI:
 
         self.log_box = scrolledtext.ScrolledText(
             log_card,
-            height=7,
+            height=4,
             bg="#0f131c",
             fg="#cbd5e1",
             insertbackground=FG,
