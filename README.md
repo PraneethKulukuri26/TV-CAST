@@ -5,7 +5,7 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#prerequisites-windows)
 [![Cast: Google TV / Chromecast](https://img.shields.io/badge/Cast-Android%20TV%20%2F%20Chromecast-34A853.svg)](#supported-devices)
 
-Cast local video files (`.mkv`, `.mp4`, HEVC/10-bit, multi-audio) or video URLs from a Windows laptop to **any Android TV / Google TV or Chromecast built-in device** over home Wi-Fi or an **offline Windows Mobile Hotspot** — with live audio-language switching, real-time subtitle delay tuning, Windows sleep protection, and an **offline Phone Remote** via QR code.
+Cast local video files (`.mkv`, `.mp4`, HEVC/10-bit, multi-audio) or video URLs from a Windows laptop to **any Android TV / Google TV or Chromecast built-in device** — with **nothing to install on your TV**, **no HDMI cable/hub**, and **no screen mirroring** (keep working on your laptop while the movie plays on the TV). Works over home Wi-Fi or an **offline Windows Mobile Hotspot**, with live audio-language switching, real-time subtitle delay tuning, Windows sleep protection, and an **offline Phone Remote** via QR code.
 
 ---
 
@@ -34,7 +34,13 @@ Cast local video files (`.mkv`, `.mp4`, HEVC/10-bit, multi-audio) or video URLs 
 
 ## Why I Built This
 
-Most desktop players struggle when casting `.mkv` files with **HEVC 10-bit video**, **EAC3/DTS 5.1 audio**, **multiple audio tracks**, or **embedded subtitles** — either failing silently on the TV or forcing a 20-minute offline re-encode before anything plays. **TV-CAST** starts playback in seconds via hardware-accelerated live HLS transcoding, lets you switch audio languages and shift subtitle timing on the fly, keeps Windows awake without forcing the screen on, and turns any phone on the same Wi-Fi/hotspot into a zero-install remote.
+I had movies stored on my Windows laptop, **no HDMI port or USB-C hub** to wire into the TV, and **Windows screen casting (`Win + K` / Miracast) wouldn't connect or extend displays** properly. Every workaround I looked up either mirrored my desktop (stopping me from working on my laptop while someone watches) or required installing third-party server/receiver apps on **both** Windows and the Smart TV.
+
+I wanted everything to run **100% locally on my laptop** with **zero apps installed on the TV**:
+
+- **Keep using your laptop freely:** The video streams directly from a local Flask server to your TV's built-in Google Cast receiver in the background — no screen mirroring, no local media window hogging your workspace.
+- **No Smart TV app required:** Works out of the box with any Android TV / Google TV or Chromecast dongle.
+- **Built for real `.mkv` movie files:** Handles HEVC 10-bit, EAC3/DTS 5.1, multiple audio languages, and embedded/external subtitles via GPU-accelerated Live HLS transcoding (starts in seconds instead of forcing a 20-minute upfront convert), live audio/subtitle delay switching, Windows idle-sleep protection, and a zero-CDN Phone Remote UI.
 
 ---
 
